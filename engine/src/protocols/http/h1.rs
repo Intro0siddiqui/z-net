@@ -137,6 +137,12 @@ impl Http1ResponseParser {
                                 continue;
                             }
 
+                            // RFC 9110 §15.2.2: 101 Switching Protocols upgrades the connection to a
+                            // different protocol, so it must never be returned to the HTTP/1.1 keep-alive pool.
+                            if status == 101 {
+                                self.keep_alive = false;
+                            }
+
                             // Check for responses that must NOT have a message body (RFC 9110 §9.3.2, §6.4.1)
                             let is_no_body = self.is_head || status == 101 || status == 204 || status == 304;
 
@@ -638,5 +644,31 @@ mod tests {
         assert!(matches!(ev2[0], Http1FeedResult::HeadersParsed { status_code: 200, .. }));
         assert_eq!(ev2[1], Http1FeedResult::BodyData(b"ok".to_vec()));
         assert_eq!(ev2[2], Http1FeedResult::Complete { keep_alive: true });
+    }
+
+    #[test]
+    fn test_parse_101_switching_protocols_disables_keep_alive() {
+        let mut parser = Http1ResponseParser::new();
+        let raw = concat!(
+            "HTTP/1.1 101 Switching Protocols\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+        );
+        let events = parser.feed(raw.as_bytes()).expect("parse 101 Switching Protocols");
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            Http1FeedResult::HeadersParsed {
+                status_code,
+                keep_alive,
+                ..
+            } => {
+                assert_eq!(*status_code, 101);
+                assert!(!keep_alive);
+            }
+            other => panic!("Expected 101 HeadersParsed, got {:?}", other),
+        }
+        assert_eq!(events[1], Http1FeedResult::Complete { keep_alive: false });
+        assert!(parser.unexpected_eof_reason().is_none());
     }
 }
