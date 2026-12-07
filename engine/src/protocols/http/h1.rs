@@ -292,6 +292,23 @@ impl Http1ResponseParser {
         }
         results
     }
+
+    /// Returns a descriptive error if the parser is in an incomplete state upon EOF.
+    pub fn unexpected_eof_reason(&self) -> Option<String> {
+        match self.state {
+            ParserState::Finished | ParserState::CloseDelimited => None,
+            ParserState::AwaitingHeaders => Some(
+                "Unexpected EOF before HTTP/1.1 response headers were received".to_string(),
+            ),
+            ParserState::FixedBody { remaining } => Some(format!(
+                "Unexpected EOF: truncated HTTP/1.1 body ({} bytes remaining before Content-Length)",
+                remaining
+            )),
+            ParserState::ChunkedBody { .. } => Some(
+                "Unexpected EOF: truncated HTTP/1.1 chunked response body".to_string(),
+            ),
+        }
+    }
 }
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {

@@ -260,6 +260,73 @@ impl QuicHandshakeState {
     }
 }
 
+
+fn drive_h3_send_body(
+    h3_conn: &mut quiche::h3::Connection,
+    conn: &mut quiche::Connection,
+    stream_id: u64,
+    body: &[u8],
+    body_offset: &mut usize,
+) -> Result<bool, String> {
+    while *body_offset < body.len() {
+        match h3_conn.send_body(conn, stream_id, &body[*body_offset..], true) {
+            Ok(written) => {
+                *body_offset += written;
+                if written == 0 {
+                    // Flow-control window temporarily exhausted; retry after peer ACKs/window updates.
+                    return Ok(false);
+                }
+            }
+            Err(quiche::h3::Error::Done) => {
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "HTTP/3 send_body failed after {}/{} bytes: {:?}",
+                    *body_offset,
+                    body.len(),
+                    e
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn validate_h3_stream_completion(
+    headers_dispatched: bool,
+    received_fin: bool,
+    expected_content_length: Option<u64>,
+    received_wire_body_bytes: u64,
+    body_sent: usize,
+    body_total: usize,
+) -> Result<(), String> {
+    if body_sent < body_total {
+        return Err(format!(
+            "HTTP/3 request body truncated: sent {} of {} bytes",
+            body_sent, body_total
+        ));
+    }
+    if !headers_dispatched {
+        return Err("HTTP/3 stream closed before response headers were received".to_string());
+    }
+    if !received_fin {
+        return Err(format!(
+            "HTTP/3 stream closed without FIN after {} body bytes",
+            received_wire_body_bytes
+        ));
+    }
+    if let Some(expected) = expected_content_length {
+        if received_wire_body_bytes != expected {
+            return Err(format!(
+                "HTTP/3 response body truncated/mismatched: received {} of {} expected bytes",
+                received_wire_body_bytes, expected
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct Http3Client;
 
 impl Http3Client {
@@ -323,21 +390,24 @@ impl Http3Client {
             ));
         }
 
-        let has_body = options.body.as_ref().map_or(false, |b| !b.is_empty());
+        let req_body: &[u8] = options.body.as_deref().unwrap_or(&[]);
+        let mut body_offset: usize = 0;
+        let has_body = !req_body.is_empty();
         let req_stream_id = h3_conn
             .send_request(&mut state.conn, &h3_headers, !has_body)
             .map_err(|e| format!("quiche::h3 send_request failed: {:?}", e))?;
 
-        if let Some(ref body) = options.body {
-            if !body.is_empty() {
-                let _ = h3_conn.send_body(&mut state.conn, req_stream_id, body, true);
-            }
+        if has_body {
+            drive_h3_send_body(&mut h3_conn, &mut state.conn, req_stream_id, req_body, &mut body_offset)?;
         }
         state.flush_transmits();
 
         let has_range_header = options.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range"));
         let mut decompressor: Option<StreamDecompressor> = None;
         let mut headers_dispatched = false;
+        let mut expected_content_length: Option<u64> = None;
+        let mut received_wire_body_bytes: u64 = 0;
+        let mut received_fin = false;
         let mut stream_finished = false;
         let mut rx_buf = [0u8; 4096];
         let request_deadline = Instant::now() + options.timeout;
@@ -347,6 +417,13 @@ impl Http3Client {
                 return Err("Request cancelled".to_string());
             }
             if Instant::now() > request_deadline {
+                if body_offset < req_body.len() {
+                    return Err(format!(
+                        "HTTP/3 request timed out with truncated POST body: sent {} of {} bytes",
+                        body_offset,
+                        req_body.len()
+                    ));
+                }
                 return Err("HTTP/3 request timed out".to_string());
             }
 
@@ -375,6 +452,10 @@ impl Http3Client {
                 }
             }
 
+            if body_offset < req_body.len() {
+                drive_h3_send_body(&mut h3_conn, &mut state.conn, req_stream_id, req_body, &mut body_offset)?;
+            }
+
             loop {
                 match h3_conn.poll(&mut state.conn) {
                     Ok((sid, quiche::h3::Event::Headers { list, .. })) if sid == req_stream_id => {
@@ -391,6 +472,21 @@ impl Http3Client {
                         }
 
                         if !headers_dispatched {
+                            let is_no_body_response = options.method.eq_ignore_ascii_case("HEAD")
+                                || (100..200).contains(&status)
+                                || status == 204
+                                || status == 304;
+                            if !is_no_body_response {
+                                if let Some((_, cl_val)) = headers_vec
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                {
+                                    if let Ok(cl) = cl_val.trim().parse::<u64>() {
+                                        expected_content_length = Some(cl);
+                                    }
+                                }
+                            }
+
                             let should_decompress =
                                 options.transparent_decompression && !has_range_header && status != 206;
                             if should_decompress {
@@ -415,54 +511,65 @@ impl Http3Client {
                     }
                     Ok((sid, quiche::h3::Event::Data)) if sid == req_stream_id => {
                         let mut body_buf = [0u8; 8192];
-                        while let Ok(read) = h3_conn.recv_body(&mut state.conn, sid, &mut body_buf) {
-                            if read == 0 {
-                                break;
-                            }
-                            let chunk = &body_buf[..read];
-                            if let Some(ref mut dec) = decompressor {
-                                dec.feed(chunk, |decompressed| {
-                                    if let Some(ring) = body_ring {
-                                        let mut offset = 0;
-                                        while offset < decompressed.len()
-                                            && !ring.is_closed.load(Ordering::Acquire)
-                                        {
-                                            let written = ring.write_slice(&decompressed[offset..]);
-                                            offset += written;
-                                            if offset < decompressed.len() {
-                                                ring.wait_drain(5);
+                        loop {
+                            match h3_conn.recv_body(&mut state.conn, sid, &mut body_buf) {
+                                Ok(0) => break,
+                                Ok(read) => {
+                                    received_wire_body_bytes += read as u64;
+                                    let chunk = &body_buf[..read];
+                                    if let Some(ref mut dec) = decompressor {
+                                        dec.feed(chunk, |decompressed| {
+                                            if let Some(ring) = body_ring {
+                                                let mut offset = 0;
+                                                while offset < decompressed.len()
+                                                    && !ring.is_closed.load(Ordering::Acquire)
+                                                {
+                                                    let written = ring.write_slice(&decompressed[offset..]);
+                                                    offset += written;
+                                                    if offset < decompressed.len() {
+                                                        ring.wait_drain(5);
+                                                    }
+                                                }
+                                            }
+                                            on_data_chunk(decompressed);
+                                        })?;
+                                    } else {
+                                        if let Some(ring) = body_ring {
+                                            let mut offset = 0;
+                                            while offset < chunk.len()
+                                                && !ring.is_closed.load(Ordering::Acquire)
+                                            {
+                                                let written = ring.write_slice(&chunk[offset..]);
+                                                offset += written;
+                                                if offset < chunk.len() {
+                                                    ring.wait_drain(5);
+                                                }
                                             }
                                         }
-                                    }
-                                    on_data_chunk(decompressed);
-                                })?;
-                            } else {
-                                if let Some(ring) = body_ring {
-                                    let mut offset = 0;
-                                    while offset < chunk.len()
-                                        && !ring.is_closed.load(Ordering::Acquire)
-                                    {
-                                        let written = ring.write_slice(&chunk[offset..]);
-                                        offset += written;
-                                        if offset < chunk.len() {
-                                            ring.wait_drain(5);
-                                        }
+                                        on_data_chunk(chunk);
                                     }
                                 }
-                                on_data_chunk(chunk);
+                                Err(quiche::h3::Error::Done) => break,
+                                Err(e) => return Err(format!("quiche::h3 recv_body error: {:?}", e)),
                             }
                         }
                     }
                     Ok((sid, quiche::h3::Event::Finished)) if sid == req_stream_id => {
+                        received_fin = true;
                         stream_finished = true;
                         break;
                     }
-                    Ok((sid, quiche::h3::Event::Reset(_))) if sid == req_stream_id => {
-                        return Err("HTTP/3 stream reset by peer".to_string());
+                    Ok((sid, quiche::h3::Event::Reset(err_code))) if sid == req_stream_id => {
+                        return Err(format!("HTTP/3 stream reset by peer (error code {})", err_code));
                     }
-                    Ok((_, quiche::h3::Event::GoAway)) => {
-                        stream_finished = true;
-                        break;
+                    Ok((goaway_id, quiche::h3::Event::GoAway)) => {
+                        if req_stream_id >= goaway_id {
+                            return Err(format!(
+                                "HTTP/3 GOAWAY rejected stream {} (goaway_id={})",
+                                req_stream_id, goaway_id
+                            ));
+                        }
+                        // Active stream below GOAWAY ID may still complete cleanly; continue polling.
                     }
                     Ok(_) => {}
                     Err(quiche::h3::Error::Done) => break,
@@ -478,14 +585,33 @@ impl Http3Client {
             state.flush_transmits();
 
             if state.conn.is_closed() && !stream_finished {
+                if body_offset < req_body.len() {
+                    return Err(format!(
+                        "HTTP/3 connection closed with truncated request body: sent {} of {} bytes",
+                        body_offset,
+                        req_body.len()
+                    ));
+                }
                 if !headers_dispatched {
                     return Err("HTTP/3 connection closed before response headers".to_string());
                 }
-                stream_finished = true;
+                return Err(format!(
+                    "HTTP/3 connection closed before stream finished (received {} body bytes without FIN)",
+                    received_wire_body_bytes
+                ));
             } else if !got_packet && !stream_finished {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+
+        validate_h3_stream_completion(
+            headers_dispatched,
+            received_fin,
+            expected_content_length,
+            received_wire_body_bytes,
+            body_offset,
+            req_body.len(),
+        )?;
 
         if let Some(dec) = decompressor.take() {
             dec.finish(|decompressed| {
@@ -496,9 +622,6 @@ impl Http3Client {
             })?;
         }
 
-        if !headers_dispatched {
-            return Err("HTTP/3 stream closed before response headers were received".to_string());
-        }
         on_complete(false);
         Ok(true)
     }
@@ -552,5 +675,365 @@ mod tests {
         )
         .expect("boring tls init");
         assert!(boring_tls.build_quiche_config().is_ok());
+    }
+
+    #[test]
+    fn test_validate_h3_stream_completion_rejects_missing_fin_and_truncation() {
+        // Missing FIN after headers/data
+        let err = validate_h3_stream_completion(true, false, Some(10), 10, 0, 0).unwrap_err();
+        assert!(err.contains("without FIN"), "unexpected err: {}", err);
+
+        // Truncated Content-Length even with FIN
+        let err = validate_h3_stream_completion(true, true, Some(100), 42, 0, 0).unwrap_err();
+        assert!(err.contains("42 of 100"), "unexpected err: {}", err);
+
+        // Truncated POST body
+        let err = validate_h3_stream_completion(true, true, Some(2), 2, 128, 4096).unwrap_err();
+        assert!(err.contains("128 of 4096"), "unexpected err: {}", err);
+
+        // Valid complete response
+        assert!(validate_h3_stream_completion(true, true, Some(42), 42, 4096, 4096).is_ok());
+    }
+
+    /// Generate an ephemeral self-signed X.509 cert + private key pair using `boring`
+    /// and write them to temp PEM files for in-process QUIC/HTTP3 loopback tests.
+    fn make_test_quic_cert_files(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use boring::asn1::Asn1Time;
+        use boring::bn::BigNum;
+        use boring::hash::MessageDigest;
+        use boring::pkey::PKey;
+        use boring::rsa::Rsa;
+        use boring::x509::{X509Builder, X509NameBuilder};
+
+        let rsa = Rsa::generate(2048).expect("rsa gen");
+        let pkey = PKey::from_rsa(rsa).expect("pkey");
+
+        let mut name = X509NameBuilder::new().expect("name builder");
+        name.append_entry_by_text("CN", "localhost").expect("cn");
+        let name = name.build();
+
+        let mut builder = X509Builder::new().expect("x509 builder");
+        builder.set_version(2).expect("v3");
+        let serial = BigNum::from_u32(1).expect("bn").to_asn1_integer().expect("asn1");
+        builder.set_serial_number(&serial).expect("serial");
+        builder.set_subject_name(&name).expect("subject");
+        builder.set_issuer_name(&name).expect("issuer");
+        builder.set_pubkey(&pkey).expect("pubkey");
+        let not_before = Asn1Time::days_from_now(0).expect("not before");
+        let not_after = Asn1Time::days_from_now(1).expect("not after");
+        builder.set_not_before(&not_before).expect("set not before");
+        builder.set_not_after(&not_after).expect("set not after");
+        builder.sign(&pkey, MessageDigest::sha256()).expect("sign");
+        let cert = builder.build();
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let cert_path = dir.join(format!("znet_h3_test_{}_{}.crt", pid, tag));
+        let key_path = dir.join(format!("znet_h3_test_{}_{}.key", pid, tag));
+        std::fs::write(&cert_path, cert.to_pem().expect("cert pem")).expect("write cert");
+        std::fs::write(&key_path, pkey.private_key_to_pem_pkcs8().expect("key pem")).expect("write key");
+        (cert_path, key_path)
+    }
+
+    enum MockH3ServerBehavior {
+        /// Send headers + partial body, then close QUIC connection without sending stream FIN.
+        CloseWithoutFin,
+        /// Send headers advertising Content-Length: 100, send only 10 bytes with FIN=true.
+        TruncatedContentLengthWithFin,
+        /// Configure tiny stream flow-control window and close connection before full POST body is sent.
+        TruncatePostBody,
+        /// Echo full request body back with matching Content-Length and FIN=true.
+        CompleteEcho,
+    }
+
+    fn run_loopback_h3_test(
+        tag: &str,
+        behavior: MockH3ServerBehavior,
+        method: &str,
+        req_body: Option<Vec<u8>>,
+    ) -> (Result<bool, String>, Vec<u8>, bool) {
+        let (cert_path, key_path) = make_test_quic_cert_files(tag);
+        let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind server udp");
+        server_sock.set_nonblocking(true).expect("server nonblocking");
+        let server_addr = server_sock.local_addr().expect("server addr");
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+        client_sock.set_nonblocking(true).expect("client nonblocking");
+        let client_addr = client_sock.local_addr().expect("client addr");
+
+        let cert_path_srv = cert_path.clone();
+        let key_path_srv = key_path.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut srv_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("srv cfg");
+            srv_cfg
+                .load_cert_chain_from_pem_file(cert_path_srv.to_str().unwrap())
+                .expect("load cert");
+            srv_cfg
+                .load_priv_key_from_pem_file(key_path_srv.to_str().unwrap())
+                .expect("load key");
+            srv_cfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL).expect("alpn");
+            srv_cfg.set_max_idle_timeout(5_000);
+            srv_cfg.set_max_recv_udp_payload_size(1350);
+            srv_cfg.set_max_send_udp_payload_size(1350);
+            srv_cfg.set_initial_max_data(1_000_000);
+            match behavior {
+                MockH3ServerBehavior::TruncatePostBody => {
+                    // Tiny bidirectional stream flow-control window so a multi-KB POST cannot fit in one write.
+                    srv_cfg.set_initial_max_stream_data_bidi_remote(64);
+                }
+                _ => {
+                    srv_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+                }
+            }
+            srv_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+            srv_cfg.set_initial_max_stream_data_uni(1_000_000);
+            srv_cfg.set_initial_max_streams_bidi(16);
+            srv_cfg.set_initial_max_streams_uni(16);
+
+            let mut conn: Option<quiche::Connection> = None;
+            let mut h3_conn: Option<quiche::h3::Connection> = None;
+            let mut rx_buf = [0u8; 4096];
+            let mut tx_buf = [0u8; 1350];
+            let mut received_req_body = Vec::new();
+            let mut responded = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            while Instant::now() < deadline {
+                loop {
+                    match server_sock.recv_from(&mut rx_buf) {
+                        Ok((len, from)) => {
+                            if conn.is_none() {
+                                let _hdr = quiche::Header::from_slice(&mut rx_buf[..len], quiche::MAX_CONN_ID_LEN)
+                                    .expect("parse initial hdr");
+                                let scid = generate_scid();
+                                let mut c = quiche::accept(&scid, None, server_addr, from, &mut srv_cfg)
+                                    .expect("quiche accept");
+                                let _ = c.recv(
+                                    &mut rx_buf[..len],
+                                    quiche::RecvInfo { from, to: server_addr },
+                                );
+                                conn = Some(c);
+                            } else if let Some(ref mut c) = conn {
+                                let _ = c.recv(
+                                    &mut rx_buf[..len],
+                                    quiche::RecvInfo { from, to: server_addr },
+                                );
+                            }
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+
+                if let Some(ref mut c) = conn {
+                    if c.is_established() && h3_conn.is_none() {
+                        let h3_cfg = quiche::h3::Config::new().expect("h3 cfg");
+                        h3_conn = Some(quiche::h3::Connection::with_transport(c, &h3_cfg).expect("h3 srv"));
+                    }
+
+                    if let Some(ref mut h3) = h3_conn {
+                        loop {
+                            match h3.poll(c) {
+                                Ok((sid, quiche::h3::Event::Headers { .. })) => {
+                                    match behavior {
+                                        MockH3ServerBehavior::CloseWithoutFin => {
+                                            let hdrs = vec![
+                                                quiche::h3::Header::new(b":status", b"200"),
+                                                quiche::h3::Header::new(b"content-length", b"50"),
+                                            ];
+                                            let _ = h3.send_response(c, sid, &hdrs, false);
+                                            let _ = h3.send_body(c, sid, b"partial-no-fin", false);
+                                            // Flush partial data first, then close QUIC connection cleanly without stream FIN.
+                                            while let Ok((w, info)) = c.send(&mut tx_buf) {
+                                                let _ = server_sock.send_to(&tx_buf[..w], info.to);
+                                            }
+                                            let _ = c.close(true, 0, b"closing without fin");
+                                            responded = true;
+                                        }
+                                        MockH3ServerBehavior::TruncatedContentLengthWithFin => {
+                                            let hdrs = vec![
+                                                quiche::h3::Header::new(b":status", b"200"),
+                                                quiche::h3::Header::new(b"content-length", b"100"),
+                                            ];
+                                            let _ = h3.send_response(c, sid, &hdrs, false);
+                                            let _ = h3.send_body(c, sid, b"0123456789", true);
+                                            responded = true;
+                                        }
+                                        MockH3ServerBehavior::TruncatePostBody => {
+                                            // Close the connection before expanding stream flow-control window.
+                                            let _ = c.close(true, 0, b"closing mid post");
+                                            responded = true;
+                                        }
+                                        MockH3ServerBehavior::CompleteEcho => {}
+                                    }
+                                }
+                                Ok((sid, quiche::h3::Event::Data)) => {
+                                    let mut b = [0u8; 4096];
+                                    while let Ok(n) = h3.recv_body(c, sid, &mut b) {
+                                        received_req_body.extend_from_slice(&b[..n]);
+                                    }
+                                }
+                                Ok((sid, quiche::h3::Event::Finished)) => {
+                                    if matches!(behavior, MockH3ServerBehavior::CompleteEcho) && !responded {
+                                        let len_str = received_req_body.len().to_string();
+                                        let hdrs = vec![
+                                            quiche::h3::Header::new(b":status", b"200"),
+                                            quiche::h3::Header::new(b"content-length", len_str.as_bytes()),
+                                        ];
+                                        let _ = h3.send_response(c, sid, &hdrs, false);
+                                        let _ = h3.send_body(c, sid, &received_req_body, true);
+                                        responded = true;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(quiche::h3::Error::Done) => break,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+
+                    if let Some(t) = c.timeout() {
+                        if t.is_zero() {
+                            c.on_timeout();
+                        }
+                    }
+                    while let Ok((w, info)) = c.send(&mut tx_buf) {
+                        let _ = server_sock.send_to(&tx_buf[..w], info.to);
+                    }
+                    if c.is_closed() && responded {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        // Build client QUIC connection with verify_peer(false) for self-signed loopback cert
+        let mut cli_cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("cli cfg");
+        cli_cfg.verify_peer(false);
+        cli_cfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL).expect("alpn");
+        cli_cfg.set_max_idle_timeout(5_000);
+        cli_cfg.set_max_recv_udp_payload_size(1350);
+        cli_cfg.set_max_send_udp_payload_size(1350);
+        cli_cfg.set_initial_max_data(1_000_000);
+        cli_cfg.set_initial_max_stream_data_bidi_local(1_000_000);
+        cli_cfg.set_initial_max_stream_data_bidi_remote(1_000_000);
+        cli_cfg.set_initial_max_stream_data_uni(1_000_000);
+        cli_cfg.set_initial_max_streams_bidi(16);
+        cli_cfg.set_initial_max_streams_uni(16);
+
+        let scid = generate_scid();
+        let conn = quiche::connect(Some("localhost"), &scid, client_addr, server_addr, &mut cli_cfg)
+            .expect("quiche connect");
+
+        let mut state = QuicHandshakeState {
+            socket: client_sock,
+            conn,
+            local_addr: client_addr,
+            peer_addr: server_addr,
+            host: "localhost".to_string(),
+            session_store: Arc::new(BoringSessionStore::in_memory()),
+        };
+        state.flush_transmits();
+
+        let hs_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < hs_deadline {
+            if state.poll_recv_and_advance().expect("handshake advance") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(state.conn.is_established(), "QUIC loopback handshake must establish");
+
+        let url = format!("https://localhost:{}/test", server_addr.port());
+        let mut opts = HttpRequestOptions::new(method, &url);
+        opts.timeout = Duration::from_secs(3);
+        if let Some(b) = req_body {
+            opts = opts.body(b);
+        }
+
+        let mut resp_body = Vec::new();
+        let mut completed = false;
+        let res = Http3Client::execute_connected_streaming(
+            state,
+            &opts,
+            None,
+            |_status, _reason, _headers| {},
+            |chunk| resp_body.extend_from_slice(chunk),
+            |_ka| completed = true,
+            || false,
+        );
+
+        let _ = server_thread.join();
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
+
+        (res, resp_body, completed)
+    }
+
+    #[test]
+    fn test_h3_stream_close_without_fin_returns_err() {
+        let (res, _body, completed) =
+            run_loopback_h3_test("close_no_fin", MockH3ServerBehavior::CloseWithoutFin, "GET", None);
+        assert!(res.is_err(), "HTTP/3 close without FIN must return Err, got: {:?}", res);
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("without FIN") || err.contains("closed"),
+            "unexpected err: {}",
+            err
+        );
+        assert!(!completed, "on_complete must not fire when stream closes without FIN");
+    }
+
+    #[test]
+    fn test_h3_truncated_content_length_with_fin_returns_err() {
+        let (res, _body, completed) = run_loopback_h3_test(
+            "trunc_cl",
+            MockH3ServerBehavior::TruncatedContentLengthWithFin,
+            "GET",
+            None,
+        );
+        assert!(res.is_err(), "HTTP/3 truncated Content-Length must return Err, got: {:?}", res);
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("10 of 100") || err.contains("truncated") || err.contains("mismatch"),
+            "unexpected err: {}",
+            err
+        );
+        assert!(!completed, "on_complete must not fire on truncated Content-Length");
+    }
+
+    #[test]
+    fn test_h3_post_body_truncation_returns_err() {
+        let payload = vec![b'A'; 4096];
+        let (res, _body, completed) = run_loopback_h3_test(
+            "trunc_post",
+            MockH3ServerBehavior::TruncatePostBody,
+            "POST",
+            Some(payload),
+        );
+        assert!(res.is_err(), "HTTP/3 truncated POST body must return Err, got: {:?}", res);
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("truncated") || err.contains("send_body") || err.contains("closed"),
+            "unexpected err: {}",
+            err
+        );
+        assert!(!completed, "on_complete must not fire when POST body is truncated");
+    }
+
+    #[test]
+    fn test_h3_complete_post_and_response_succeeds() {
+        let payload = b"hello complete http3 post payload".to_vec();
+        let (res, body, completed) = run_loopback_h3_test(
+            "complete_echo",
+            MockH3ServerBehavior::CompleteEcho,
+            "POST",
+            Some(payload.clone()),
+        );
+        assert!(res.is_ok(), "complete HTTP/3 POST/response must succeed, got: {:?}", res);
+        assert!(completed, "on_complete must fire on complete HTTP/3 response");
+        assert_eq!(body, payload);
     }
 }
