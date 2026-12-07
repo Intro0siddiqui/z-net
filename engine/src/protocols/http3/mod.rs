@@ -261,24 +261,36 @@ impl QuicHandshakeState {
 }
 
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum H3SendBodyStatus {
+    Complete,
+    Blocked,
+    StoppedByPeer,
+}
+
 fn drive_h3_send_body(
     h3_conn: &mut quiche::h3::Connection,
     conn: &mut quiche::Connection,
     stream_id: u64,
     body: &[u8],
     body_offset: &mut usize,
-) -> Result<bool, String> {
+) -> Result<H3SendBodyStatus, String> {
     while *body_offset < body.len() {
         match h3_conn.send_body(conn, stream_id, &body[*body_offset..], true) {
             Ok(written) => {
                 *body_offset += written;
                 if written == 0 {
                     // Flow-control window temporarily exhausted; retry after peer ACKs/window updates.
-                    return Ok(false);
+                    return Ok(H3SendBodyStatus::Blocked);
                 }
             }
             Err(quiche::h3::Error::Done) => {
-                return Ok(false);
+                return Ok(H3SendBodyStatus::Blocked);
+            }
+            Err(quiche::h3::Error::TransportError(quiche::Error::StreamStopped(_))) => {
+                // Server sent STOP_SENDING (e.g. early 413/401/403/302 rejection). Stop sending
+                // the request body cleanly without aborting so we can read the server's response.
+                return Ok(H3SendBodyStatus::StoppedByPeer);
             }
             Err(e) => {
                 return Err(format!(
@@ -290,23 +302,19 @@ fn drive_h3_send_body(
             }
         }
     }
-    Ok(true)
+    Ok(H3SendBodyStatus::Complete)
 }
 
 fn validate_h3_stream_completion(
     headers_dispatched: bool,
+    response_status: u16,
     received_fin: bool,
     expected_content_length: Option<u64>,
     received_wire_body_bytes: u64,
     body_sent: usize,
     body_total: usize,
+    body_send_stopped: bool,
 ) -> Result<(), String> {
-    if body_sent < body_total {
-        return Err(format!(
-            "HTTP/3 request body truncated: sent {} of {} bytes",
-            body_sent, body_total
-        ));
-    }
     if !headers_dispatched {
         return Err("HTTP/3 stream closed before response headers were received".to_string());
     }
@@ -321,6 +329,17 @@ fn validate_h3_stream_completion(
             return Err(format!(
                 "HTTP/3 response body truncated/mismatched: received {} of {} expected bytes",
                 received_wire_body_bytes, expected
+            ));
+        }
+    }
+    if body_sent < body_total {
+        // Accept an incomplete request upload when the peer sent STOP_SENDING or returned
+        // a complete early redirect/error response (>= 300) with FIN.
+        let early_server_response = body_send_stopped || response_status >= 300;
+        if !early_server_response {
+            return Err(format!(
+                "HTTP/3 request body truncated: sent {} of {} bytes",
+                body_sent, body_total
             ));
         }
     }
@@ -392,19 +411,26 @@ impl Http3Client {
 
         let req_body: &[u8] = options.body.as_deref().unwrap_or(&[]);
         let mut body_offset: usize = 0;
+        let mut body_send_stopped = false;
         let has_body = !req_body.is_empty();
         let req_stream_id = h3_conn
             .send_request(&mut state.conn, &h3_headers, !has_body)
             .map_err(|e| format!("quiche::h3 send_request failed: {:?}", e))?;
 
         if has_body {
-            drive_h3_send_body(&mut h3_conn, &mut state.conn, req_stream_id, req_body, &mut body_offset)?;
+            if matches!(
+                drive_h3_send_body(&mut h3_conn, &mut state.conn, req_stream_id, req_body, &mut body_offset)?,
+                H3SendBodyStatus::StoppedByPeer
+            ) {
+                body_send_stopped = true;
+            }
         }
         state.flush_transmits();
 
         let has_range_header = options.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range"));
         let mut decompressor: Option<StreamDecompressor> = None;
         let mut headers_dispatched = false;
+        let mut response_status: u16 = 0;
         let mut expected_content_length: Option<u64> = None;
         let mut received_wire_body_bytes: u64 = 0;
         let mut received_fin = false;
@@ -417,7 +443,7 @@ impl Http3Client {
                 return Err("Request cancelled".to_string());
             }
             if Instant::now() > request_deadline {
-                if body_offset < req_body.len() {
+                if !body_send_stopped && body_offset < req_body.len() {
                     return Err(format!(
                         "HTTP/3 request timed out with truncated POST body: sent {} of {} bytes",
                         body_offset,
@@ -452,8 +478,13 @@ impl Http3Client {
                 }
             }
 
-            if body_offset < req_body.len() {
-                drive_h3_send_body(&mut h3_conn, &mut state.conn, req_stream_id, req_body, &mut body_offset)?;
+            if !body_send_stopped && body_offset < req_body.len() {
+                if matches!(
+                    drive_h3_send_body(&mut h3_conn, &mut state.conn, req_stream_id, req_body, &mut body_offset)?,
+                    H3SendBodyStatus::StoppedByPeer
+                ) {
+                    body_send_stopped = true;
+                }
             }
 
             loop {
@@ -469,6 +500,12 @@ impl Http3Client {
                             } else if !name.starts_with(':') {
                                 headers_vec.push((name, value));
                             }
+                        }
+
+                        // RFC 9114 §4.1: Ignore interim 1xx informational responses (e.g. 103 Early Hints)
+                        // without setting headers_dispatched so the final response headers are dispatched.
+                        if (100..200).contains(&status) {
+                            continue;
                         }
 
                         if !headers_dispatched {
@@ -487,8 +524,10 @@ impl Http3Client {
                                 }
                             }
 
-                            let should_decompress =
-                                options.transparent_decompression && !has_range_header && status != 206;
+                            let should_decompress = options.transparent_decompression
+                                && !has_range_header
+                                && status != 206
+                                && !is_no_body_response;
                             if should_decompress {
                                 if let Some((_, enc)) = headers_vec
                                     .iter()
@@ -505,6 +544,7 @@ impl Http3Client {
                                         && !k.eq_ignore_ascii_case("content-length")
                                 });
                             }
+                            response_status = status;
                             on_headers(status, "", &headers_vec);
                             headers_dispatched = true;
                         }
@@ -585,7 +625,7 @@ impl Http3Client {
             state.flush_transmits();
 
             if state.conn.is_closed() && !stream_finished {
-                if body_offset < req_body.len() {
+                if !body_send_stopped && body_offset < req_body.len() {
                     return Err(format!(
                         "HTTP/3 connection closed with truncated request body: sent {} of {} bytes",
                         body_offset,
@@ -606,11 +646,13 @@ impl Http3Client {
 
         validate_h3_stream_completion(
             headers_dispatched,
+            response_status,
             received_fin,
             expected_content_length,
             received_wire_body_bytes,
             body_offset,
             req_body.len(),
+            body_send_stopped,
         )?;
 
         if let Some(dec) = decompressor.take() {
@@ -680,19 +722,23 @@ mod tests {
     #[test]
     fn test_validate_h3_stream_completion_rejects_missing_fin_and_truncation() {
         // Missing FIN after headers/data
-        let err = validate_h3_stream_completion(true, false, Some(10), 10, 0, 0).unwrap_err();
+        let err = validate_h3_stream_completion(true, 200, false, Some(10), 10, 0, 0, false).unwrap_err();
         assert!(err.contains("without FIN"), "unexpected err: {}", err);
 
         // Truncated Content-Length even with FIN
-        let err = validate_h3_stream_completion(true, true, Some(100), 42, 0, 0).unwrap_err();
+        let err = validate_h3_stream_completion(true, 200, true, Some(100), 42, 0, 0, false).unwrap_err();
         assert!(err.contains("42 of 100"), "unexpected err: {}", err);
 
-        // Truncated POST body
-        let err = validate_h3_stream_completion(true, true, Some(2), 2, 128, 4096).unwrap_err();
+        // Truncated POST body on 200 OK without STOP_SENDING
+        let err = validate_h3_stream_completion(true, 200, true, Some(2), 2, 128, 4096, false).unwrap_err();
         assert!(err.contains("128 of 4096"), "unexpected err: {}", err);
 
+        // Early 413 error response with FIN and partial POST upload must be accepted
+        assert!(validate_h3_stream_completion(true, 413, true, Some(17), 17, 64, 4096, true).is_ok());
+        assert!(validate_h3_stream_completion(true, 413, true, Some(17), 17, 64, 4096, false).is_ok());
+
         // Valid complete response
-        assert!(validate_h3_stream_completion(true, true, Some(42), 42, 4096, 4096).is_ok());
+        assert!(validate_h3_stream_completion(true, 200, true, Some(42), 42, 4096, 4096, false).is_ok());
     }
 
     /// Generate an ephemeral self-signed X.509 cert + private key pair using `boring`
@@ -744,14 +790,29 @@ mod tests {
         TruncatePostBody,
         /// Echo full request body back with matching Content-Length and FIN=true.
         CompleteEcho,
+        /// Send 103 Early Hints headers followed by final 200 OK + body + FIN.
+        EarlyHintsThenOk,
+        /// Send 304 Not Modified with Content-Encoding: gzip and Content-Length: 512 (no body).
+        NotModifiedGzip,
+        /// Configure tiny stream flow-control window, send STOP_SENDING + early 413 response + FIN.
+        Early413OnPost,
     }
 
-    fn run_loopback_h3_test(
+    struct LoopbackH3Outcome {
+        res: Result<bool, String>,
+        status: u16,
+        header_callbacks: usize,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        completed: bool,
+    }
+
+    fn run_loopback_h3_test_full(
         tag: &str,
         behavior: MockH3ServerBehavior,
         method: &str,
         req_body: Option<Vec<u8>>,
-    ) -> (Result<bool, String>, Vec<u8>, bool) {
+    ) -> LoopbackH3Outcome {
         let (cert_path, key_path) = make_test_quic_cert_files(tag);
         let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind server udp");
         server_sock.set_nonblocking(true).expect("server nonblocking");
@@ -778,7 +839,7 @@ mod tests {
             srv_cfg.set_max_send_udp_payload_size(1350);
             srv_cfg.set_initial_max_data(1_000_000);
             match behavior {
-                MockH3ServerBehavior::TruncatePostBody => {
+                MockH3ServerBehavior::TruncatePostBody | MockH3ServerBehavior::Early413OnPost => {
                     // Tiny bidirectional stream flow-control window so a multi-KB POST cannot fit in one write.
                     srv_cfg.set_initial_max_stream_data_bidi_remote(64);
                 }
@@ -866,6 +927,42 @@ mod tests {
                                             responded = true;
                                         }
                                         MockH3ServerBehavior::CompleteEcho => {}
+                                        MockH3ServerBehavior::EarlyHintsThenOk => {
+                                            let hints = vec![
+                                                quiche::h3::Header::new(b":status", b"103"),
+                                                quiche::h3::Header::new(b"link", b"</style.css>; rel=preload; as=style"),
+                                            ];
+                                            h3.send_response(c, sid, &hints, false).expect("send 103 hints");
+                                            let ok_hdrs = vec![
+                                                quiche::h3::Header::new(b":status", b"200"),
+                                                quiche::h3::Header::new(b"content-length", b"9"),
+                                            ];
+                                            h3.send_additional_headers(c, sid, &ok_hdrs, false, false).expect("send final 200");
+                                            let _ = h3.send_body(c, sid, b"hints-ok!", true);
+                                            responded = true;
+                                        }
+                                        MockH3ServerBehavior::NotModifiedGzip => {
+                                            let hdrs = vec![
+                                                quiche::h3::Header::new(b":status", b"304"),
+                                                quiche::h3::Header::new(b"content-encoding", b"gzip"),
+                                                quiche::h3::Header::new(b"content-length", b"512"),
+                                            ];
+                                            let _ = h3.send_response(c, sid, &hdrs, true);
+                                            responded = true;
+                                        }
+                                        MockH3ServerBehavior::Early413OnPost => {
+                                            // Stop reading the request body (STOP_SENDING) and immediately send 413 + FIN.
+                                            let _ = c.stream_shutdown(sid, quiche::Shutdown::Read, 0x0100);
+                                            let err_body = b"Payload Too Large";
+                                            let len_str = err_body.len().to_string();
+                                            let hdrs = vec![
+                                                quiche::h3::Header::new(b":status", b"413"),
+                                                quiche::h3::Header::new(b"content-length", len_str.as_bytes()),
+                                            ];
+                                            let _ = h3.send_response(c, sid, &hdrs, false);
+                                            let _ = h3.send_body(c, sid, err_body, true);
+                                            responded = true;
+                                        }
                                     }
                                 }
                                 Ok((sid, quiche::h3::Event::Data)) => {
@@ -953,13 +1050,20 @@ mod tests {
             opts = opts.body(b);
         }
 
+        let mut resp_status = 0u16;
+        let mut header_callbacks = 0usize;
+        let mut resp_headers = Vec::new();
         let mut resp_body = Vec::new();
         let mut completed = false;
         let res = Http3Client::execute_connected_streaming(
             state,
             &opts,
             None,
-            |_status, _reason, _headers| {},
+            |status, _reason, headers| {
+                header_callbacks += 1;
+                resp_status = status;
+                resp_headers = headers.to_vec();
+            },
             |chunk| resp_body.extend_from_slice(chunk),
             |_ka| completed = true,
             || false,
@@ -969,7 +1073,24 @@ mod tests {
         let _ = std::fs::remove_file(&cert_path);
         let _ = std::fs::remove_file(&key_path);
 
-        (res, resp_body, completed)
+        LoopbackH3Outcome {
+            res,
+            status: resp_status,
+            header_callbacks,
+            headers: resp_headers,
+            body: resp_body,
+            completed,
+        }
+    }
+
+    fn run_loopback_h3_test(
+        tag: &str,
+        behavior: MockH3ServerBehavior,
+        method: &str,
+        req_body: Option<Vec<u8>>,
+    ) -> (Result<bool, String>, Vec<u8>, bool) {
+        let out = run_loopback_h3_test_full(tag, behavior, method, req_body);
+        (out.res, out.body, out.completed)
     }
 
     #[test]
@@ -1035,5 +1156,59 @@ mod tests {
         assert!(res.is_ok(), "complete HTTP/3 POST/response must succeed, got: {:?}", res);
         assert!(completed, "on_complete must fire on complete HTTP/3 response");
         assert_eq!(body, payload);
+    }
+
+    #[test]
+    fn test_h3_103_early_hints_before_200_ok() {
+        let out = run_loopback_h3_test_full(
+            "h3_103_hints",
+            MockH3ServerBehavior::EarlyHintsThenOk,
+            "GET",
+            None,
+        );
+        assert!(out.res.is_ok(), "H3 103 + 200 must succeed, got: {:?}", out.res);
+        assert_eq!(out.header_callbacks, 1, "on_headers must fire once for final 200 OK");
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, b"hints-ok!");
+        assert!(out.completed);
+    }
+
+    #[test]
+    fn test_h3_304_with_content_encoding_gzip_preserves_headers() {
+        let out = run_loopback_h3_test_full(
+            "h3_304_gzip",
+            MockH3ServerBehavior::NotModifiedGzip,
+            "GET",
+            None,
+        );
+        assert!(out.res.is_ok(), "H3 304 with Content-Encoding: gzip must succeed, got: {:?}", out.res);
+        assert_eq!(out.status, 304);
+        assert!(out.body.is_empty());
+        assert!(out.completed);
+        assert!(
+            out.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"),
+            "Content-Encoding must be preserved on 304, got: {:?}",
+            out.headers
+        );
+        assert!(
+            out.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-length") && v == "512"),
+            "Content-Length must be preserved on 304, got: {:?}",
+            out.headers
+        );
+    }
+
+    #[test]
+    fn test_h3_early_413_on_post_succeeds_with_stream_stopped() {
+        let payload = vec![b'X'; 4096];
+        let out = run_loopback_h3_test_full(
+            "h3_early_413",
+            MockH3ServerBehavior::Early413OnPost,
+            "POST",
+            Some(payload),
+        );
+        assert!(out.res.is_ok(), "H3 early 413 on POST must succeed, got: {:?}", out.res);
+        assert_eq!(out.status, 413);
+        assert_eq!(out.body, b"Payload Too Large");
+        assert!(out.completed);
     }
 }
