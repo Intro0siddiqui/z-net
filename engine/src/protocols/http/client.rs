@@ -1548,23 +1548,36 @@ impl HttpClientEngine {
                 Ok(0) => {
                     // EOF on stream
                     let eof_results = parser.on_eof();
+                    let mut eof_completed = false;
                     for ev in eof_results {
-                        if let Http1FeedResult::BodyData(chunk) = ev {
-                            if let Some(ref mut dec) = decompressor {
-                                dec.feed(&chunk, |decompressed_slice| {
+                        match ev {
+                            Http1FeedResult::BodyData(chunk) => {
+                                if let Some(ref mut dec) = decompressor {
+                                    dec.feed(&chunk, |decompressed_slice| {
+                                        if let Some(ring) = body_ring {
+                                            ring.write_slice(decompressed_slice);
+                                        }
+                                        on_data_chunk(decompressed_slice);
+                                    })
+                                    .map_err(|e| format!("Decompression error: {}", e))?;
+                                } else {
                                     if let Some(ring) = body_ring {
-                                        ring.write_slice(decompressed_slice);
+                                        ring.write_slice(&chunk);
                                     }
-                                    on_data_chunk(decompressed_slice);
-                                })
-                                .map_err(|e| format!("Decompression error: {}", e))?;
-                            } else {
-                                if let Some(ring) = body_ring {
-                                    ring.write_slice(&chunk);
+                                    on_data_chunk(&chunk);
                                 }
-                                on_data_chunk(&chunk);
                             }
+                            Http1FeedResult::Complete { .. } => {
+                                eof_completed = true;
+                            }
+                            _ => {}
                         }
+                    }
+                    if !eof_completed {
+                        let reason = parser.unexpected_eof_reason().unwrap_or_else(|| {
+                            "Unexpected EOF before HTTP/1.1 response completed".to_string()
+                        });
+                        return Err(reason);
                     }
                     if let Some(dec) = decompressor.take() {
                         dec.finish(|decompressed_slice| {
@@ -2490,13 +2503,17 @@ mod tests {
             .header("Connection", "keep-alive")
             .header("Host", "example.com")
             .header("Transfer-Encoding", "chunked")
-            .header("User-Agent", "Zawra/1.0");
+            .header("X-Custom", "1");
 
         let prepared = HttpClientEngine::prepare_h3_options(Some(&jar), &opts, &url);
-        // Hop-by-hop headers must be stripped
-        assert!(!prepared.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection")));
-        assert!(!prepared.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")));
-        assert!(!prepared.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")));
+        // Hop-by-hop and Host headers must be stripped
+        assert!(!prepared.headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("connection")
+                || k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("transfer-encoding")
+        }));
+        // Custom header preserved
+        assert!(prepared.headers.iter().any(|(k, v)| k == "X-Custom" && v == "1"));
         // Cookies must be merged from jar + caller
         let cookie_hdr = prepared
             .headers
@@ -2586,5 +2603,121 @@ mod tests {
 
         let jar_after = client.cookie_jar.get_cookie_header(1, &parsed).unwrap_or_default();
         assert!(!jar_after.contains("server_cookie=abc"), "Set-Cookie must not be stored in z-net CookieJar when manage_cookies=false");
+    }
+
+    #[test]
+    fn test_http1_truncated_content_length_returns_err() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                // Advertise 100 bytes, send only 11, then close immediately.
+                let response = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nHello World";
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            }
+        });
+
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
+        let client = HttpClientEngine::new(tls_cfg);
+        let url = format!("http://127.0.0.1:{}/truncated-cl", port);
+        let opts = HttpRequestOptions::new("GET", &url);
+
+        let mut completed = false;
+        let res = client.execute_streaming(
+            &opts,
+            None,
+            |_status, _reason, _headers| {},
+            |_chunk| {},
+            |_ka| {
+                completed = true;
+            },
+        );
+        let _ = server_thread.join();
+
+        assert!(res.is_err(), "truncated Content-Length response must return Err, got: {:?}", res);
+        let err_msg = res.unwrap_err();
+        assert!(
+            err_msg.contains("Unexpected EOF") && err_msg.contains("Content-Length"),
+            "unexpected error message: {}",
+            err_msg
+        );
+        assert!(!completed, "on_complete must not fire on truncated Content-Length");
+    }
+
+    #[test]
+    fn test_http1_truncated_chunked_body_returns_err() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                // First chunk complete, missing terminating 0\r\n\r\n chunk.
+                let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n";
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            }
+        });
+
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
+        let client = HttpClientEngine::new(tls_cfg);
+        let url = format!("http://127.0.0.1:{}/truncated-chunked", port);
+        let opts = HttpRequestOptions::new("GET", &url);
+
+        let mut completed = false;
+        let res = client.execute_streaming(
+            &opts,
+            None,
+            |_status, _reason, _headers| {},
+            |_chunk| {},
+            |_ka| {
+                completed = true;
+            },
+        );
+        let _ = server_thread.join();
+
+        assert!(res.is_err(), "truncated chunked response must return Err, got: {:?}", res);
+        let err_msg = res.unwrap_err();
+        assert!(
+            err_msg.contains("Unexpected EOF") && err_msg.contains("chunked"),
+            "unexpected error message: {}",
+            err_msg
+        );
+        assert!(!completed, "on_complete must not fire on truncated chunked body");
+    }
+
+    #[test]
+    fn test_http1_close_delimited_without_content_length_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nClose delimited payload";
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            }
+        });
+
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
+        let client = HttpClientEngine::new(tls_cfg);
+        let url = format!("http://127.0.0.1:{}/close-delimited", port);
+        let opts = HttpRequestOptions::new("GET", &url);
+
+        let resp = client.execute(&opts).expect("close-delimited HTTP/1.0 response must succeed");
+        let _ = server_thread.join();
+
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"Close delimited payload");
     }
 }
