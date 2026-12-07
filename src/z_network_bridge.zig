@@ -287,7 +287,7 @@ pub const Connection = struct {
     }
 
     /// Write data
-    pub fn write(self: *Self, data: []u8) !usize {
+    pub fn write(self: *Self, data: []const u8) !usize {
         var bytes_written: usize = 0;
         const result = net_write(
             self.engine,
