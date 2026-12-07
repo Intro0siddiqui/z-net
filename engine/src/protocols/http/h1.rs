@@ -42,6 +42,7 @@ pub struct Http1ResponseParser {
     state: ParserState,
     buffer: Vec<u8>,
     keep_alive: bool,
+    is_head: bool,
 }
 
 impl Default for Http1ResponseParser {
@@ -52,10 +53,18 @@ impl Default for Http1ResponseParser {
 
 impl Http1ResponseParser {
     pub fn new() -> Self {
+        Self::new_for_method(false)
+    }
+
+    /// Create a parser configured for whether the corresponding request method is HEAD.
+    /// Per RFC 9110 §9.3.2, responses to HEAD requests never contain a message body
+    /// even when Content-Length > 0 or Transfer-Encoding: chunked is present.
+    pub fn new_for_method(is_head: bool) -> Self {
         Self {
             state: ParserState::AwaitingHeaders,
             buffer: Vec::with_capacity(4096),
             keep_alive: true,
+            is_head,
         }
     }
 
@@ -64,6 +73,7 @@ impl Http1ResponseParser {
         self.state = ParserState::AwaitingHeaders;
         self.buffer.clear();
         self.keep_alive = true;
+        self.is_head = false;
     }
 
     /// Feed incoming network bytes into the parser.
@@ -117,15 +127,29 @@ impl Http1ResponseParser {
                                 !conn_close
                             };
 
-                            // Check for responses that must NOT have a message body (RFC 7230 §3.3.2)
-                            let is_no_body = (100..200).contains(&status) || status == 204 || status == 304;
+                            // RFC 9110 §15.2: Interim 1xx informational responses (other than 101
+                            // Switching Protocols) have no body and are followed by another response
+                            // on the same connection. Drain the interim header block and keep reading.
+                            if (100..200).contains(&status) && status != 101 {
+                                self.buffer.drain(0..header_len);
+                                self.state = ParserState::AwaitingHeaders;
+                                self.keep_alive = true;
+                                continue;
+                            }
 
-                            let next_state = if is_no_body || content_length == Some(0) {
+                            // Check for responses that must NOT have a message body (RFC 9110 §9.3.2, §6.4.1)
+                            let is_no_body = self.is_head || status == 101 || status == 204 || status == 304;
+
+                            // RFC 9112 §6.3: Transfer-Encoding: chunked takes precedence over Content-Length
+                            // (including Content-Length: 0).
+                            let next_state = if is_no_body {
                                 ParserState::Finished
                             } else if is_chunked {
                                 ParserState::ChunkedBody {
                                     state: ChunkState::ReadSize,
                                 }
+                            } else if content_length == Some(0) {
+                                ParserState::Finished
                             } else if let Some(len) = content_length {
                                 ParserState::FixedBody { remaining: len }
                             } else {
@@ -542,5 +566,77 @@ mod tests {
         let ev3 = parser.feed(b"\r\nTest\r\n0\r\n\r\n").unwrap();
         assert_eq!(ev3[0], Http1FeedResult::BodyData(b"Test".to_vec()));
         assert_eq!(ev3[1], Http1FeedResult::Complete { keep_alive: true });
+    }
+
+    #[test]
+    fn test_parse_head_response_with_content_length_and_chunked() {
+        // HEAD with Content-Length > 0 must complete immediately after headers.
+        let mut parser = Http1ResponseParser::new_for_method(true);
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4096\r\n\r\n";
+        let events = parser.feed(raw).expect("parse HEAD with Content-Length");
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            Http1FeedResult::HeadersParsed { status_code, content_length, .. } => {
+                assert_eq!(*status_code, 200);
+                assert_eq!(*content_length, Some(4096));
+            }
+            other => panic!("Expected HeadersParsed, got {:?}", other),
+        }
+        assert_eq!(events[1], Http1FeedResult::Complete { keep_alive: true });
+        assert!(parser.unexpected_eof_reason().is_none());
+
+        // HEAD with Transfer-Encoding: chunked must also complete immediately after headers.
+        let mut parser_chunked = Http1ResponseParser::new_for_method(true);
+        let raw_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let events_chunked = parser_chunked.feed(raw_chunked).expect("parse HEAD with chunked");
+        assert_eq!(events_chunked.len(), 2);
+        assert!(matches!(events_chunked[0], Http1FeedResult::HeadersParsed { status_code: 200, is_chunked: true, .. }));
+        assert_eq!(events_chunked[1], Http1FeedResult::Complete { keep_alive: true });
+    }
+
+    #[test]
+    fn test_parse_chunked_takes_precedence_over_content_length_zero() {
+        let mut parser = Http1ResponseParser::new();
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let events = parser.feed(raw).expect("parse chunked over CL: 0");
+        assert!(matches!(events[0], Http1FeedResult::HeadersParsed { status_code: 200, is_chunked: true, .. }));
+        assert_eq!(events[1], Http1FeedResult::BodyData(b"hello".to_vec()));
+        assert_eq!(events[2], Http1FeedResult::Complete { keep_alive: true });
+    }
+
+    #[test]
+    fn test_parse_103_early_hints_before_200_ok() {
+        // Coalesced in a single packet
+        let mut parser = Http1ResponseParser::new();
+        let raw = concat!(
+            "HTTP/1.1 103 Early Hints\r\n",
+            "Link: </style.css>; rel=preload; as=style\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Length: 5\r\n\r\n",
+            "hello"
+        );
+        let events = parser.feed(raw.as_bytes()).expect("parse 103 + 200");
+        assert_eq!(events.len(), 3);
+        match &events[0] {
+            Http1FeedResult::HeadersParsed { status_code, .. } => assert_eq!(*status_code, 200),
+            other => panic!("Expected final 200 HeadersParsed, got {:?}", other),
+        }
+        assert_eq!(events[1], Http1FeedResult::BodyData(b"hello".to_vec()));
+        assert_eq!(events[2], Http1FeedResult::Complete { keep_alive: true });
+
+        // Split across packets
+        let mut parser_split = Http1ResponseParser::new();
+        let ev1 = parser_split
+            .feed(b"HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n")
+            .expect("parse interim 103");
+        assert_eq!(ev1, vec![Http1FeedResult::NeedMoreData]);
+
+        let ev2 = parser_split
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .expect("parse final 200");
+        assert_eq!(ev2.len(), 3);
+        assert!(matches!(ev2[0], Http1FeedResult::HeadersParsed { status_code: 200, .. }));
+        assert_eq!(ev2[1], Http1FeedResult::BodyData(b"ok".to_vec()));
+        assert_eq!(ev2[2], Http1FeedResult::Complete { keep_alive: true });
     }
 }
