@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const comptime_safety = @import("comptime_safety.zig");
 
 pub const BodyRingError = error{
     Full,
@@ -172,3 +173,13 @@ pub const BodyRingManager = struct {
         _ = self.regions.remove(id);
     }
 };
+
+comptime {
+    // BodyRingDescriptor intentionally holds `buffer_ptr: [*]u8` for zero-copy
+    // shared-memory scatter-gather I/O, so verify every non-pointer atomic/wire
+    // metadata field type is pointer-free POD.
+    comptime_safety.assertPod(std.atomic.Value(u64));
+    comptime_safety.assertPod(std.atomic.Value(i32));
+    comptime_safety.assertPod(std.atomic.Value(u32));
+    comptime_safety.assertPod(std.atomic.Value(bool));
+}

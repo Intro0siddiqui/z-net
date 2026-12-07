@@ -98,6 +98,7 @@ pub const HttpCache = @import("z_cache/cache.zig").HttpCache;
 pub const CookieCache = @import("z_cache/cache.zig").CookieCache;
 pub const BodyRingManager = @import("z_body_ring.zig").BodyRingManager;
 pub const BodyRingRegion = @import("z_body_ring.zig").BodyRingRegion;
+pub const comptime_safety = @import("comptime_safety.zig");
 
 // Protocol Implementations
 pub const HttpClient = @import("z_http/http.zig").HttpClient;
@@ -436,4 +437,10 @@ pub fn formatBuildInfo(buffer: []u8) ![]u8 {
         BuildInfo.OS,
         BuildInfo.OPTIMIZE,
     });
+}
+
+comptime {
+    comptime_safety.assertPod(@import("z_network_bridge.zig").NetworkMetrics);
+    comptime_safety.assertNoPointers(@import("z_socket/socket.zig").SocketOptions);
+    comptime_safety.assertNoPointers(@import("z_websocket/websocket_protocol.zig").WebSocketProtocolConfig);
 }

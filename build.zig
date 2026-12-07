@@ -33,6 +33,12 @@ pub fn build(b: *std.Build) void {
         b.path("engine/target/release/libz_net_engine.a");
 
     // Module Definitions
+    const comptime_safety = b.addModule("comptime_safety", .{
+        .root_source_file = b.path("src/comptime_safety.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const z_socket = b.addModule("z_socket", .{
         .root_source_file = b.path("src/z_socket/socket.zig"),
         .target = target,
@@ -141,7 +147,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
 
     const modules_to_test = [_]*std.Build.Module{
-        z_socket, z_network_bridge, z_config, z_health, z_monitoring,
+        comptime_safety, z_socket, z_network_bridge, z_config, z_health, z_monitoring,
         z_compression, z_proxy, z_tls, z_webtransport, z_quic,
     };
 
