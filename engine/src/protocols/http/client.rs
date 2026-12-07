@@ -1304,9 +1304,27 @@ impl HttpClientEngine {
                                 perf.proto = "h3";
                                 return Ok(true);
                             }
-                            Ok(false) | Err(_) => {
-                                // H3 stream failed after handshake; demote origin and fall back to TCP/TLS
+                            Ok(false) => {
+                                if is_cancelled() || perf.status != 0 {
+                                    perf.proto = "h3";
+                                    return Ok(perf.status != 0);
+                                }
+                                if Self::is_non_idempotent_method(&options.method) {
+                                    perf.proto = "h3";
+                                    return Err("HTTP/3 stream failed after transmission for non-idempotent request".to_string());
+                                }
                                 self.alt_svc_registry.mark_broken(&host, port);
+                            }
+                            Err(e) => {
+                                let cancelled = is_cancelled() || e == "Request cancelled";
+                                if !cancelled {
+                                    self.alt_svc_registry.mark_broken(&host, port);
+                                }
+                                if !Self::should_fallback_after_h3_error(&options.method, perf.status, cancelled, &e) {
+                                    perf.proto = "h3";
+                                    return Err(e);
+                                }
+                                // Safe pre-header idempotent H3 failure; demoted origin and falling back to TCP/TLS.
                             }
                         }
                     }
@@ -1522,7 +1540,8 @@ impl HttpClientEngine {
             .map_err(|e| format!("Failed to flush request: {}", e))?;
 
         // 4. Progressive Read Loop
-        let mut parser = Http1ResponseParser::new();
+        let is_head = options.method.eq_ignore_ascii_case("HEAD");
+        let mut parser = Http1ResponseParser::new_for_method(is_head);
         let mut read_buf = [0u8; 8192];
         let mut headers_dispatched = false;
         let mut headers_at: Option<Instant> = None;
@@ -1601,6 +1620,9 @@ impl HttpClientEngine {
                     for ev in results {
                         match ev {
                             Http1FeedResult::HeadersParsed { status_code, reason, headers, .. } => {
+                                if (100..200).contains(&status_code) && status_code != 101 {
+                                    continue;
+                                }
                                 for (k, v) in &headers {
                                     // Automatic Set-Cookie processing into RFC 6265 CookieJar
                                     if self.manage_cookies.load(std::sync::atomic::Ordering::Relaxed) && k.eq_ignore_ascii_case("set-cookie") {
@@ -1612,9 +1634,14 @@ impl HttpClientEngine {
                                     }
                                 }
 
+                                let is_no_body_response = is_head
+                                    || (100..200).contains(&status_code)
+                                    || status_code == 204
+                                    || status_code == 304;
                                 let should_decompress = options.transparent_decompression
                                     && !has_range_header
-                                    && status_code != 206;
+                                    && status_code != 206
+                                    && !is_no_body_response;
 
                                 let mut is_decompressing = false;
                                 if should_decompress {
@@ -1740,9 +1767,18 @@ impl HttpClientEngine {
             |_keep_alive| {},
         )?;
 
-        // Handle content decompression if requested, unless Range header was specified or status is 206
+        // Handle content decompression if requested, unless Range header was specified, status is 206,
+        // or the response is bodyless (HEAD, 1xx, 204, 304).
         let has_range_header = options.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range"));
-        let final_body = if options.transparent_decompression && !has_range_header && status_code != 206 {
+        let is_no_body_response = options.method.eq_ignore_ascii_case("HEAD")
+            || (100..200).contains(&status_code)
+            || status_code == 204
+            || status_code == 304;
+        let final_body = if options.transparent_decompression
+            && !has_range_header
+            && status_code != 206
+            && !is_no_body_response
+        {
             if let Some(encoding) = resp_headers.get("content-encoding") {
                 decompress_payload(encoding, &raw_body).unwrap_or(raw_body)
             } else {
@@ -1758,6 +1794,40 @@ impl HttpClientEngine {
             headers: resp_headers,
             body: final_body,
         })
+    }
+
+    fn is_non_idempotent_method(method: &str) -> bool {
+        method.eq_ignore_ascii_case("POST")
+            || method.eq_ignore_ascii_case("PUT")
+            || method.eq_ignore_ascii_case("PATCH")
+            || method.eq_ignore_ascii_case("DELETE")
+    }
+
+    /// Determine whether an HTTP/3 execution error may safely fall back to TCP/TLS.
+    /// Never fall back if cancelled, if headers were already dispatched, or if a
+    /// non-idempotent request already started transmitting over HTTP/3.
+    fn should_fallback_after_h3_error(
+        method: &str,
+        headers_dispatched_status: u16,
+        cancelled: bool,
+        err: &str,
+    ) -> bool {
+        if cancelled || err == "Request cancelled" {
+            return false;
+        }
+        if headers_dispatched_status != 0 {
+            return false;
+        }
+        if Self::is_non_idempotent_method(method) {
+            let failed_before_send = err.starts_with("Invalid URL:")
+                || err.starts_with("quiche::h3::Config failed:")
+                || err.starts_with("quiche::h3::Connection failed:")
+                || err.starts_with("quiche::h3 send_request failed:");
+            if !failed_before_send {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -2719,5 +2789,171 @@ mod tests {
 
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"Close delimited payload");
+    }
+
+    #[test]
+    fn test_http1_head_with_content_length_and_gzip_preserves_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                // Keep-alive HEAD response advertising Content-Length > 0 and Content-Encoding: gzip
+                // with zero body bytes sent.
+                let response = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 512\r\nConnection: keep-alive\r\n\r\n";
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+                // Hold connection open briefly so a buggy client waiting for 512 bytes would stall.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        });
+
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
+        let client = HttpClientEngine::new(tls_cfg);
+        let url = format!("http://127.0.0.1:{}/head-gzip", port);
+        let opts = HttpRequestOptions::new("HEAD", &url);
+
+        let resp = client.execute(&opts).expect("HEAD with Content-Length + gzip must succeed");
+        let _ = server_thread.join();
+
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.is_empty(), "HEAD response body must be empty");
+        assert_eq!(resp.headers.get("content-encoding").map(String::as_str), Some("gzip"));
+        assert_eq!(resp.headers.get("content-length").map(String::as_str), Some("512"));
+    }
+
+    #[test]
+    fn test_http1_304_with_content_encoding_gzip_preserves_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 256\r\nETag: \"v1\"\r\n\r\n";
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            }
+        });
+
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
+        let client = HttpClientEngine::new(tls_cfg);
+        let url = format!("http://127.0.0.1:{}/not-modified", port);
+        let opts = HttpRequestOptions::new("GET", &url);
+
+        let resp = client.execute(&opts).expect("304 with Content-Encoding: gzip must succeed");
+        let _ = server_thread.join();
+
+        assert_eq!(resp.status, 304);
+        assert!(resp.body.is_empty());
+        assert_eq!(resp.headers.get("content-encoding").map(String::as_str), Some("gzip"));
+        assert_eq!(resp.headers.get("content-length").map(String::as_str), Some("256"));
+    }
+
+    #[test]
+    fn test_http1_103_early_hints_before_200_ok() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let hints = b"HTTP/1.1 103 Early Hints\r\nLink: </main.css>; rel=preload; as=style\r\n\r\n";
+                let _ = stream.write_all(hints);
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let final_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nfinal-body!";
+                let _ = stream.write_all(final_resp);
+                let _ = stream.flush();
+            }
+        });
+
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
+        let client = HttpClientEngine::new(tls_cfg);
+        let url = format!("http://127.0.0.1:{}/early-hints", port);
+        let opts = HttpRequestOptions::new("GET", &url);
+
+        let mut header_callbacks = 0usize;
+        let mut final_status = 0u16;
+        let mut body = Vec::new();
+        let mut completed = false;
+        client
+            .execute_streaming(
+                &opts,
+                None,
+                |status, _reason, _headers| {
+                    header_callbacks += 1;
+                    final_status = status;
+                },
+                |chunk| body.extend_from_slice(chunk),
+                |_ka| completed = true,
+            )
+            .expect("103 Early Hints followed by 200 OK must succeed");
+        let _ = server_thread.join();
+
+        assert_eq!(header_callbacks, 1, "on_headers must fire once for the final 200 response");
+        assert_eq!(final_status, 200);
+        assert_eq!(body, b"final-body!");
+        assert!(completed);
+    }
+
+    #[test]
+    fn test_h3_fallback_guard_blocks_cancelled_midstream_and_non_idempotent() {
+        // Cancelled request must never fall back to TCP/TLS.
+        assert!(!HttpClientEngine::should_fallback_after_h3_error(
+            "GET",
+            0,
+            true,
+            "HTTP/3 request timed out"
+        ));
+        assert!(!HttpClientEngine::should_fallback_after_h3_error(
+            "GET",
+            0,
+            false,
+            "Request cancelled"
+        ));
+
+        // Mid-stream failure after headers were already dispatched must never fall back.
+        assert!(!HttpClientEngine::should_fallback_after_h3_error(
+            "GET",
+            200,
+            false,
+            "HTTP/3 stream reset by peer (error code 0)"
+        ));
+
+        // Non-idempotent requests that already started transmitting over H3 must never fall back.
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert!(
+                !HttpClientEngine::should_fallback_after_h3_error(
+                    method,
+                    0,
+                    false,
+                    "HTTP/3 request timed out"
+                ),
+                "{} must not fall back after H3 transmission started",
+                method
+            );
+        }
+
+        // Safe idempotent GET/HEAD failing before headers without cancellation MAY fall back.
+        assert!(HttpClientEngine::should_fallback_after_h3_error(
+            "GET",
+            0,
+            false,
+            "HTTP/3 stream reset by peer (error code 0)"
+        ));
+        assert!(HttpClientEngine::should_fallback_after_h3_error(
+            "HEAD",
+            0,
+            false,
+            "HTTP/3 connection closed before response headers"
+        ));
     }
 }
