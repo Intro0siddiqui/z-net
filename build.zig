@@ -45,11 +45,20 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const z_body_ring = b.addModule("z_body_ring", .{
+        .root_source_file = b.path("src/z_body_ring.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    z_body_ring.addImport("comptime_safety", comptime_safety);
+
     const z_network_bridge = b.addModule("z_network_bridge", .{
         .root_source_file = b.path("src/z_network_bridge.zig"),
         .target = target,
         .optimize = optimize,
     });
+    z_network_bridge.addImport("comptime_safety", comptime_safety);
+    z_network_bridge.addImport("z_body_ring", z_body_ring);
 
     const z_config = b.addModule("z_config", .{
         .root_source_file = b.path("src/z_config/validator.zig"),
@@ -75,11 +84,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    z_compression.addImport("z_body_ring", b.createModule(.{
-        .root_source_file = b.path("src/z_body_ring.zig"),
-        .target = target,
-        .optimize = optimize,
-    }));
+    z_compression.addImport("z_body_ring", z_body_ring);
 
     // Feature 2: Proxies
     const z_proxy = b.addModule("z_proxy", .{
@@ -134,6 +139,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    znet.addImport("comptime_safety", comptime_safety);
+    znet.addImport("z_body_ring", z_body_ring);
+    znet.addImport("z_network_bridge", z_network_bridge);
+    znet.addImport("z_socket", z_socket);
 
     // C-ABI Static Library for Go / CGO interop
     const libznet = b.addLibrary(.{
@@ -147,7 +156,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
 
     const modules_to_test = [_]*std.Build.Module{
-        comptime_safety, z_socket, z_network_bridge, z_config, z_health, z_monitoring,
+        comptime_safety, z_body_ring, z_socket, z_network_bridge, z_config, z_health, z_monitoring,
         z_compression, z_proxy, z_tls, z_webtransport, z_quic,
     };
 

@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const comptime_safety = @import("comptime_safety.zig");
+const comptime_safety = @import("comptime_safety");
 
 pub const BodyRingError = error{
     Full,

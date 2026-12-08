@@ -4,7 +4,7 @@
 //! All data passes through without heap allocation.
 
 const std = @import("std");
-const comptime_safety = @import("comptime_safety.zig");
+const comptime_safety = @import("comptime_safety");
 
 // ============================================================
 // C ABI Type Bindings
@@ -17,7 +17,7 @@ pub const FetchHandle = ?*anyopaque;
 pub const ConnHandle = ?*anyopaque;
 pub const BodyRingHandle = ?*anyopaque;
 
-pub const BodyRingDescriptor = @import("z_body_ring.zig").BodyRingDescriptor;
+pub const BodyRingDescriptor = @import("z_body_ring").BodyRingDescriptor;
 
 /// Fetch options
 pub const FetchOptions = extern struct {
