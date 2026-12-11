@@ -1,15 +1,9 @@
 //! Compression Stream Decoders (Rust FFI backing for z_compression)
 //!
-//! Exposes streaming Brotli and Zstd decoders via C ABI symbols that the
-//! Zig `z_compression` module calls into. This file is compiled into
+//! Exposes stateful streaming Brotli and Zstd decoders via C ABI symbols that
+//! the Zig `z_compression` module calls into. This file is compiled into
 //! `liblean_net.a` so the Zig side can `extern fn` the symbols without
 //! any extra linker flags.
-//!
-//! Design note: both decoders are stateless at the Rust layer. The Rust
-//! type used as a handle is a zero-sized placeholder, while the actual
-//! stateful decoding happens per-`feed` call by wrapping the input slice
-//! in a fresh decoder. This keeps the C ABI simple and matches the
-//! streaming use case (incremental chunks arriving off the wire).
 
 use std::ffi::{c_int, c_uchar, c_void};
 use std::io::{Read, Write};
@@ -17,19 +11,42 @@ use std::io::{Read, Write};
 use brotli::Decompressor as BrotliReader;
 use zstd::stream::Decoder as ZstdReaderInner;
 
-// Placeholder struct that backs the opaque handle. Holding a single u8
-// means the pointer is non-null and the type is `Sized` so it can be
-// `Box::from_raw`'d in `_free`.
-#[repr(C)]
-struct DecoderState {
-    _placeholder: u8,
+struct BrotliDecoderState {
+    decoder: brotli::DecompressorWriter<Vec<u8>>,
+    pending_offset: usize,
+    fed_any_bytes: bool,
+}
+
+struct ZstdDecoderState {
+    decoder: zstd::stream::write::Decoder<'static, Vec<u8>>,
+    pending_offset: usize,
+    fed_any_bytes: bool,
+}
+
+fn drain_buffered_output(buf: &mut Vec<u8>, pending_offset: &mut usize, out_slice: &mut [u8]) -> usize {
+    let available = buf.len().saturating_sub(*pending_offset);
+    if available == 0 || out_slice.is_empty() {
+        return 0;
+    }
+    let to_copy = available.min(out_slice.len());
+    out_slice[..to_copy].copy_from_slice(&buf[*pending_offset..*pending_offset + to_copy]);
+    *pending_offset += to_copy;
+    if *pending_offset >= buf.len() {
+        buf.clear();
+        *pending_offset = 0;
+    }
+    to_copy
 }
 
 // ----- Brotli ---------------------------------------------------------------
 
 #[no_mangle]
 pub extern "C" fn znet_brotli_decoder_new() -> *mut c_void {
-    Box::into_raw(Box::new(DecoderState { _placeholder: 0 })) as *mut c_void
+    Box::into_raw(Box::new(BrotliDecoderState {
+        decoder: brotli::DecompressorWriter::new(Vec::new(), 4096),
+        pending_offset: 0,
+        fed_any_bytes: false,
+    })) as *mut c_void
 }
 
 #[no_mangle]
@@ -44,34 +61,53 @@ pub extern "C" fn znet_brotli_decoder_feed(
     if handle.is_null() || input.is_null() || out_buf.is_null() || out_produced.is_null() {
         return -1;
     }
-    // Validate the handle so a bad pointer surfaces as an error rather than UB.
     unsafe {
-        let _ = (handle as *const DecoderState).as_ref();
-    }
-    unsafe {
+        let state = &mut *(handle as *mut BrotliDecoderState);
         let in_slice = std::slice::from_raw_parts(input, input_len);
         let out_slice = std::slice::from_raw_parts_mut(out_buf, out_cap);
-        let mut reader = BrotliReader::new(in_slice, 4096);
-        match reader.read(out_slice) {
-            Ok(n) => {
-                *out_produced = n;
-                0
+
+        if !in_slice.is_empty() {
+            state.fed_any_bytes = true;
+            if state.decoder.write_all(in_slice).is_err() {
+                return -2;
             }
-            Err(_) => -2,
         }
+
+        let produced = drain_buffered_output(
+            state.decoder.get_mut(),
+            &mut state.pending_offset,
+            out_slice,
+        );
+        *out_produced = produced;
+        0
     }
 }
 
 #[no_mangle]
-pub extern "C" fn znet_brotli_decoder_finish(_handle: *mut c_void) -> c_int {
-    0
+pub extern "C" fn znet_brotli_decoder_finish(handle: *mut c_void) -> c_int {
+    if handle.is_null() {
+        return -1;
+    }
+    unsafe {
+        let state = &mut *(handle as *mut BrotliDecoderState);
+        if !state.fed_any_bytes {
+            return 0;
+        }
+        if state.decoder.flush().is_err() {
+            return -2;
+        }
+        if state.decoder.close().is_err() {
+            return -2;
+        }
+        0
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn znet_brotli_decoder_free(handle: *mut c_void) {
     if !handle.is_null() {
         unsafe {
-            let _ = Box::from_raw(handle as *mut DecoderState);
+            let _ = Box::from_raw(handle as *mut BrotliDecoderState);
         }
     }
 }
@@ -80,7 +116,14 @@ pub extern "C" fn znet_brotli_decoder_free(handle: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn znet_zstd_decoder_new() -> *mut c_void {
-    Box::into_raw(Box::new(DecoderState { _placeholder: 0 })) as *mut c_void
+    match zstd::stream::write::Decoder::new(Vec::new()) {
+        Ok(decoder) => Box::into_raw(Box::new(ZstdDecoderState {
+            decoder,
+            pending_offset: 0,
+            fed_any_bytes: false,
+        })) as *mut c_void,
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -96,35 +139,52 @@ pub extern "C" fn znet_zstd_decoder_feed(
         return -1;
     }
     unsafe {
-        let _ = (handle as *const DecoderState).as_ref();
-    }
-    unsafe {
+        let state = &mut *(handle as *mut ZstdDecoderState);
         let in_slice = std::slice::from_raw_parts(input, input_len);
         let out_slice = std::slice::from_raw_parts_mut(out_buf, out_cap);
-        let mut decoder = match ZstdReaderInner::new(in_slice) {
-            Ok(d) => d,
-            Err(_) => return -2,
-        };
-        match decoder.read(out_slice) {
-            Ok(n) => {
-                *out_produced = n;
-                0
+
+        if !in_slice.is_empty() {
+            state.fed_any_bytes = true;
+            if state.decoder.write_all(in_slice).is_err() {
+                return -2;
             }
-            Err(_) => -3,
+            if state.decoder.flush().is_err() {
+                return -3;
+            }
         }
+
+        let produced = drain_buffered_output(
+            state.decoder.get_mut(),
+            &mut state.pending_offset,
+            out_slice,
+        );
+        *out_produced = produced;
+        0
     }
 }
 
 #[no_mangle]
-pub extern "C" fn znet_zstd_decoder_finish(_handle: *mut c_void) -> c_int {
-    0
+pub extern "C" fn znet_zstd_decoder_finish(handle: *mut c_void) -> c_int {
+    if handle.is_null() {
+        return -1;
+    }
+    unsafe {
+        let state = &mut *(handle as *mut ZstdDecoderState);
+        if !state.fed_any_bytes {
+            return 0;
+        }
+        if state.decoder.flush().is_err() {
+            return -2;
+        }
+        0
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn znet_zstd_decoder_free(handle: *mut c_void) {
     if !handle.is_null() {
         unsafe {
-            let _ = Box::from_raw(handle as *mut DecoderState);
+            let _ = Box::from_raw(handle as *mut ZstdDecoderState);
         }
     }
 }
@@ -188,27 +248,42 @@ pub fn decompress_payload(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String
     Ok(out)
 }
 
-/// Progressive streaming decompressor supporting gzip, deflate, br, and zstd.
-pub enum StreamDecompressor {
+enum StreamDecompressorInner {
     Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
     Deflate(flate2::write::ZlibDecoder<Vec<u8>>),
     Brotli(brotli::DecompressorWriter<Vec<u8>>),
     Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
 }
 
+/// Progressive streaming decompressor supporting gzip, deflate, br, and zstd.
+pub struct StreamDecompressor {
+    inner: StreamDecompressorInner,
+    fed_any_bytes: bool,
+}
+
 impl StreamDecompressor {
     /// Create a decompressor instance for the given encoding string.
     pub fn new(encoding: &str) -> Option<Self> {
-        match encoding.trim().to_ascii_lowercase().as_str() {
-            "gzip" | "x-gzip" => Some(StreamDecompressor::Gzip(flate2::write::MultiGzDecoder::new(Vec::new()))),
-            "deflate" => Some(StreamDecompressor::Deflate(flate2::write::ZlibDecoder::new(Vec::new()))),
-            "br" => Some(StreamDecompressor::Brotli(brotli::DecompressorWriter::new(Vec::new(), 4096))),
+        let inner = match encoding.trim().to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => {
+                StreamDecompressorInner::Gzip(flate2::write::MultiGzDecoder::new(Vec::new()))
+            }
+            "deflate" => {
+                StreamDecompressorInner::Deflate(flate2::write::ZlibDecoder::new(Vec::new()))
+            }
+            "br" => {
+                StreamDecompressorInner::Brotli(brotli::DecompressorWriter::new(Vec::new(), 4096))
+            }
             "zstd" => {
                 let decoder = zstd::stream::write::Decoder::new(Vec::new()).ok()?;
-                Some(StreamDecompressor::Zstd(decoder))
+                StreamDecompressorInner::Zstd(decoder)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(Self {
+            inner,
+            fed_any_bytes: false,
+        })
     }
 
     /// Feed a compressed chunk into the decompressor, invoking `on_output` with any decompressed bytes.
@@ -216,8 +291,9 @@ impl StreamDecompressor {
         if chunk.is_empty() {
             return Ok(());
         }
-        match self {
-            StreamDecompressor::Gzip(d) => {
+        self.fed_any_bytes = true;
+        match &mut self.inner {
+            StreamDecompressorInner::Gzip(d) => {
                 d.write_all(chunk).map_err(|e| format!("Gzip streaming decompression error: {}", e))?;
                 let buf = d.get_mut();
                 if !buf.is_empty() {
@@ -225,7 +301,7 @@ impl StreamDecompressor {
                     buf.clear();
                 }
             }
-            StreamDecompressor::Deflate(d) => {
+            StreamDecompressorInner::Deflate(d) => {
                 d.write_all(chunk).map_err(|e| format!("Deflate streaming decompression error: {}", e))?;
                 let buf = d.get_mut();
                 if !buf.is_empty() {
@@ -233,7 +309,7 @@ impl StreamDecompressor {
                     buf.clear();
                 }
             }
-            StreamDecompressor::Brotli(d) => {
+            StreamDecompressorInner::Brotli(d) => {
                 d.write_all(chunk).map_err(|e| format!("Brotli streaming decompression error: {}", e))?;
                 let buf = d.get_mut();
                 if !buf.is_empty() {
@@ -241,7 +317,7 @@ impl StreamDecompressor {
                     buf.clear();
                 }
             }
-            StreamDecompressor::Zstd(d) => {
+            StreamDecompressorInner::Zstd(d) => {
                 d.write_all(chunk).map_err(|e| format!("Zstd streaming decompression error: {}", e))?;
                 d.flush().map_err(|e| format!("Zstd flush error: {}", e))?;
                 let buf = d.get_mut();
@@ -255,19 +331,24 @@ impl StreamDecompressor {
     }
 
     /// Complete decompression, flushing any remaining buffered bytes.
+    /// Returns `Ok(())` cleanly when no bytes were ever fed (e.g. 0-byte `200 OK`
+    /// responses carrying a `Content-Encoding` header across H1/H2/H3).
     pub fn finish<F: FnMut(&[u8])>(self, mut on_output: F) -> Result<(), String> {
-        let remaining = match self {
-            StreamDecompressor::Gzip(d) => {
+        if !self.fed_any_bytes {
+            return Ok(());
+        }
+        let remaining = match self.inner {
+            StreamDecompressorInner::Gzip(d) => {
                 d.finish().map_err(|e| format!("Gzip finish error: {}", e))?
             }
-            StreamDecompressor::Deflate(d) => {
+            StreamDecompressorInner::Deflate(d) => {
                 d.finish().map_err(|e| format!("Deflate finish error: {}", e))?
             }
-            StreamDecompressor::Brotli(mut d) => {
+            StreamDecompressorInner::Brotli(mut d) => {
                 let _ = d.close();
                 d.into_inner().map_err(|_| "Brotli close/finish error".to_string())?
             }
-            StreamDecompressor::Zstd(mut d) => {
+            StreamDecompressorInner::Zstd(mut d) => {
                 let _ = d.flush();
                 d.into_inner()
             }
@@ -396,6 +477,147 @@ mod tests {
             output.extend_from_slice(decompressed);
         }).expect("finish zstd decompressor");
 
+        assert_eq!(output, original);
+    }
+
+    #[test]
+    fn test_streaming_decompress_empty_body_finish_ok() {
+        for encoding in ["gzip", "deflate", "br", "zstd"] {
+            let mut decompressor =
+                StreamDecompressor::new(encoding).expect("create decompressor");
+            let mut output = Vec::new();
+            decompressor
+                .feed(&[], |chunk| output.extend_from_slice(chunk))
+                .expect("empty feed must succeed");
+            decompressor
+                .finish(|chunk| output.extend_from_slice(chunk))
+                .unwrap_or_else(|e| panic!("empty finish for {} failed: {}", encoding, e));
+            assert!(output.is_empty(), "empty body for {} must emit 0 bytes", encoding);
+        }
+    }
+
+    #[test]
+    fn test_ffi_brotli_decoder_stateful_streaming() {
+        use brotli::CompressorWriter;
+        let original = b"Stateful FFI brotli streaming payload across chunks! ".repeat(30);
+        let mut compressed = Vec::new();
+        {
+            let mut writer = CompressorWriter::new(&mut compressed, 4096, 5, 22);
+            writer.write_all(&original).unwrap();
+        }
+
+        let handle = znet_brotli_decoder_new();
+        assert!(!handle.is_null());
+
+        let mut output = Vec::new();
+        let mut out_buf = [0u8; 64];
+        for chunk in compressed.chunks(9) {
+            let mut produced: usize = 0;
+            let rc = znet_brotli_decoder_feed(
+                handle,
+                chunk.as_ptr(),
+                chunk.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            );
+            assert_eq!(rc, 0);
+            output.extend_from_slice(&out_buf[..produced]);
+            // Drain any remaining buffered decompressed bytes when output buffer filled
+            while produced == out_buf.len() {
+                produced = 0;
+                let rc2 = znet_brotli_decoder_feed(
+                    handle,
+                    chunk.as_ptr(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut produced,
+                );
+                assert_eq!(rc2, 0);
+                output.extend_from_slice(&out_buf[..produced]);
+            }
+        }
+
+        assert_eq!(znet_brotli_decoder_finish(handle), 0);
+        // Drain any final bytes flushed by finish
+        loop {
+            let mut produced: usize = 0;
+            let rc = znet_brotli_decoder_feed(
+                handle,
+                original.as_ptr(),
+                0,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            );
+            assert_eq!(rc, 0);
+            if produced == 0 {
+                break;
+            }
+            output.extend_from_slice(&out_buf[..produced]);
+        }
+
+        znet_brotli_decoder_free(handle);
+        assert_eq!(output, original);
+    }
+
+    #[test]
+    fn test_ffi_zstd_decoder_stateful_streaming() {
+        let original = b"Stateful FFI zstd streaming payload across chunks! ".repeat(30);
+        let compressed = zstd::encode_all(&original[..], 3).unwrap();
+
+        let handle = znet_zstd_decoder_new();
+        assert!(!handle.is_null());
+
+        let mut output = Vec::new();
+        let mut out_buf = [0u8; 64];
+        for chunk in compressed.chunks(11) {
+            let mut produced: usize = 0;
+            let rc = znet_zstd_decoder_feed(
+                handle,
+                chunk.as_ptr(),
+                chunk.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            );
+            assert_eq!(rc, 0);
+            output.extend_from_slice(&out_buf[..produced]);
+            while produced == out_buf.len() {
+                produced = 0;
+                let rc2 = znet_zstd_decoder_feed(
+                    handle,
+                    chunk.as_ptr(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut produced,
+                );
+                assert_eq!(rc2, 0);
+                output.extend_from_slice(&out_buf[..produced]);
+            }
+        }
+
+        assert_eq!(znet_zstd_decoder_finish(handle), 0);
+        loop {
+            let mut produced: usize = 0;
+            let rc = znet_zstd_decoder_feed(
+                handle,
+                original.as_ptr(),
+                0,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            );
+            assert_eq!(rc, 0);
+            if produced == 0 {
+                break;
+            }
+            output.extend_from_slice(&out_buf[..produced]);
+        }
+
+        znet_zstd_decoder_free(handle);
         assert_eq!(output, original);
     }
 }

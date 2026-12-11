@@ -328,6 +328,10 @@ impl HttpClientEngine {
     {
         use crate::protocols::http3::QuicHandshakeState;
 
+        if is_cancelled() {
+            return Err("Request cancelled during HEv3 race".to_string());
+        }
+
         let is_ip_literal = host.parse::<std::net::IpAddr>().is_ok();
         let dns_start = Instant::now();
         let tcp_addrs = dns_resolver.resolve(host, port)?;
@@ -361,6 +365,10 @@ impl HttpClientEngine {
         let race_start = Instant::now();
         let cad_deadline = race_start + cad;
         let total_deadline = race_start + timeout;
+
+        if is_cancelled() {
+            return Err("Request cancelled during HEv3 race".to_string());
+        }
 
         // 1. Start QUIC (quiche) UDP handshake first
         let mut quic_opt: Option<(QuicHandshakeState, SharedFd<std::net::UdpSocket>)> = None;
@@ -1309,9 +1317,9 @@ impl HttpClientEngine {
                                     perf.proto = "h3";
                                     return Ok(perf.status != 0);
                                 }
-                                if Self::is_non_idempotent_method(&options.method) {
+                                if !Self::is_safe_method(&options.method) {
                                     perf.proto = "h3";
-                                    return Err("HTTP/3 stream failed after transmission for non-idempotent request".to_string());
+                                    return Err("HTTP/3 stream failed after transmission for unsafe request method".to_string());
                                 }
                                 self.alt_svc_registry.mark_broken(&host, port);
                             }
@@ -1366,7 +1374,10 @@ impl HttpClientEngine {
                         }
                         preconnected_tls_stream = Some(tls_stream);
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        if is_cancelled() || e.contains("cancelled") {
+                            return Err(e);
+                        }
                         // Both legs failed or timed out in HEv3 race; demote H3 and fall through to standard path
                         self.alt_svc_registry.mark_broken(&host, port);
                     }
@@ -1619,7 +1630,14 @@ impl HttpClientEngine {
 
                     for ev in results {
                         match ev {
-                            Http1FeedResult::HeadersParsed { status_code, reason, headers, .. } => {
+                            Http1FeedResult::HeadersParsed {
+                                status_code,
+                                reason,
+                                headers,
+                                is_chunked,
+                                content_length,
+                                ..
+                            } => {
                                 if (100..200).contains(&status_code) && status_code != 101 {
                                     continue;
                                 }
@@ -1637,7 +1655,8 @@ impl HttpClientEngine {
                                 let is_no_body_response = is_head
                                     || (100..200).contains(&status_code)
                                     || status_code == 204
-                                    || status_code == 304;
+                                    || status_code == 304
+                                    || (!is_chunked && content_length == Some(0));
                                 let should_decompress = options.transparent_decompression
                                     && !has_range_header
                                     && status_code != 206
@@ -1796,16 +1815,17 @@ impl HttpClientEngine {
         })
     }
 
-    fn is_non_idempotent_method(method: &str) -> bool {
-        method.eq_ignore_ascii_case("POST")
-            || method.eq_ignore_ascii_case("PUT")
-            || method.eq_ignore_ascii_case("PATCH")
-            || method.eq_ignore_ascii_case("DELETE")
+    /// RFC 9110 §9.2.1 safe methods allowed to fall back after H3 transmission starts.
+    fn is_safe_method(method: &str) -> bool {
+        method.eq_ignore_ascii_case("GET")
+            || method.eq_ignore_ascii_case("HEAD")
+            || method.eq_ignore_ascii_case("OPTIONS")
+            || method.eq_ignore_ascii_case("TRACE")
     }
 
     /// Determine whether an HTTP/3 execution error may safely fall back to TCP/TLS.
-    /// Never fall back if cancelled, if headers were already dispatched, or if a
-    /// non-idempotent request already started transmitting over HTTP/3.
+    /// Never fall back if cancelled, if headers were already dispatched, or if an
+    /// unsafe request method already started transmitting over HTTP/3.
     fn should_fallback_after_h3_error(
         method: &str,
         headers_dispatched_status: u16,
@@ -1818,7 +1838,7 @@ impl HttpClientEngine {
         if headers_dispatched_status != 0 {
             return false;
         }
-        if Self::is_non_idempotent_method(method) {
+        if !Self::is_safe_method(method) {
             let failed_before_send = err.starts_with("Invalid URL:")
                 || err.starts_with("quiche::h3::Config failed:")
                 || err.starts_with("quiche::h3::Connection failed:")
@@ -2928,8 +2948,8 @@ mod tests {
             "HTTP/3 stream reset by peer (error code 0)"
         ));
 
-        // Non-idempotent requests that already started transmitting over H3 must never fall back.
-        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        // Unsafe / custom methods that already started transmitting over H3 must never fall back.
+        for method in ["POST", "PUT", "PATCH", "DELETE", "CONNECT", "PROPFIND", "MKCOL", "LOCK"] {
             assert!(
                 !HttpClientEngine::should_fallback_after_h3_error(
                     method,
@@ -2940,20 +2960,94 @@ mod tests {
                 "{} must not fall back after H3 transmission started",
                 method
             );
+            // Pre-send H3 setup errors may still fall back for unsafe methods.
+            assert!(
+                HttpClientEngine::should_fallback_after_h3_error(
+                    method,
+                    0,
+                    false,
+                    "quiche::h3 send_request failed: stream blocked"
+                ),
+                "{} may fall back if H3 failed before send",
+                method
+            );
         }
 
-        // Safe idempotent GET/HEAD failing before headers without cancellation MAY fall back.
-        assert!(HttpClientEngine::should_fallback_after_h3_error(
-            "GET",
-            0,
-            false,
-            "HTTP/3 stream reset by peer (error code 0)"
-        ));
-        assert!(HttpClientEngine::should_fallback_after_h3_error(
-            "HEAD",
-            0,
-            false,
-            "HTTP/3 connection closed before response headers"
-        ));
+        // RFC 9110 §9.2.1 safe methods (case-insensitive) failing before headers without cancellation MAY fall back.
+        for method in ["GET", "HEAD", "OPTIONS", "TRACE", "get", "options", "Trace"] {
+            assert!(
+                HttpClientEngine::should_fallback_after_h3_error(
+                    method,
+                    0,
+                    false,
+                    "HTTP/3 stream reset by peer (error code 0)"
+                ),
+                "{} must be eligible for H3 fallback",
+                method
+            );
+        }
+    }
+
+    #[test]
+    fn test_hev3_cancellation_before_dns_does_not_demote_alt_svc() {
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
+        let client = HttpClientEngine::new(tls_cfg);
+
+        // Register an active Alt-Svc H3 target on an unreachable local port
+        client
+            .alt_svc_registry
+            .insert("127.0.0.1", 19443, "h3=\":19443\"; ma=86400");
+
+        let opts = HttpRequestOptions::new("GET", "https://127.0.0.1:19443/cancelled");
+        let res = client.execute_streaming_with_cancel(
+            &opts,
+            None,
+            |_, _, _| {},
+            |_| {},
+            |_| {},
+            || true,
+        );
+
+        assert!(res.is_err(), "cancelled HEv3 race must return Err immediately");
+        assert!(
+            res.unwrap_err().contains("cancelled"),
+            "error must indicate cancellation"
+        );
+        // Cancellation must NOT mark Alt-Svc as broken
+        assert_eq!(
+            client.alt_svc_registry.get_h3_target("127.0.0.1", 19443),
+            Some(("127.0.0.1".to_string(), 19443))
+        );
+    }
+
+    #[test]
+    fn test_http1_empty_200_content_length_zero_with_gzip_skips_decompressor() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            }
+        });
+
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
+        let client = HttpClientEngine::new(tls_cfg);
+        let url = format!("http://127.0.0.1:{}/empty-gzip", port);
+        let opts = HttpRequestOptions::new("GET", &url);
+
+        let resp = client.execute(&opts).expect("200 OK with Content-Length: 0 + gzip must succeed");
+        let _ = server_thread.join();
+
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.is_empty());
+        assert_eq!(resp.headers.get("content-encoding").map(String::as_str), Some("gzip"));
+        assert_eq!(resp.headers.get("content-length").map(String::as_str), Some("0"));
     }
 }

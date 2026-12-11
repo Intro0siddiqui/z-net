@@ -300,6 +300,7 @@ pub struct NetEngine {
     conn_body_rings: HashMap<usize, u64>,
     quic_conns: HashMap<usize, crate::protocols::http3::QuicHandshakeState>,
     next_quic_id: usize,
+    metrics: NetworkMetrics,
     pub last_error: std::sync::Mutex<Option<String>>,
 }
 
@@ -330,6 +331,15 @@ impl NetEngine {
             conn_body_rings: HashMap::new(),
             quic_conns: HashMap::new(),
             next_quic_id: 1,
+            metrics: NetworkMetrics {
+                total_packets_sent: 0,
+                total_packets_received: 0,
+                packet_loss_rate: 0.0,
+                average_latency_ms: 0.0,
+                jitter_ms: 0.0,
+                throughput_mbps: 0.0,
+                connection_quality_score: 100.0,
+            },
             last_error: std::sync::Mutex::new(None),
         })
     }
@@ -1200,19 +1210,18 @@ pub extern "C" fn net_get_metrics(engine_handle: NetEngineHandle) -> *const Netw
     if engine_handle.is_null() {
         return std::ptr::null();
     }
-    
-    // In a real implementation, this would return a pointer to metrics stored in the engine.
-    // We use Box::into_raw to provide a stable pointer for this scaffolding.
-    let metrics = Box::new(NetworkMetrics {
-        total_packets_sent: 0,
-        total_packets_received: 0,
+
+    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    engine.metrics = NetworkMetrics {
+        total_packets_sent: engine.metrics.total_packets_sent,
+        total_packets_received: engine.metrics.total_packets_received,
         packet_loss_rate: 0.0,
         average_latency_ms: 0.0,
         jitter_ms: 0.0,
         throughput_mbps: 0.0,
         connection_quality_score: 100.0,
-    });
-    Box::into_raw(metrics)
+    };
+    &engine.metrics as *const NetworkMetrics
 }
 
 // ============================================================
@@ -1704,6 +1713,24 @@ mod tests {
         // Close connection cleanly
         let close_res = net_http3_close(engine, conn_handle);
         assert_eq!(close_res, NS_OK);
+
+        net_engine_destroy(engine);
+    }
+
+    #[test]
+    fn test_c_abi_net_get_metrics_returns_stable_engine_pointer() {
+        assert!(net_get_metrics(std::ptr::null_mut()).is_null());
+
+        let engine = net_engine_create();
+        assert!(!engine.is_null());
+
+        let ptr1 = net_get_metrics(engine);
+        let ptr2 = net_get_metrics(engine);
+        assert!(!ptr1.is_null());
+        assert_eq!(ptr1, ptr2, "net_get_metrics must return stable engine-owned pointer without leaking");
+        unsafe {
+            assert_eq!((*ptr1).connection_quality_score, 100.0);
+        }
 
         net_engine_destroy(engine);
     }

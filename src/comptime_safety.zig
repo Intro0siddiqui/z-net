@@ -3,14 +3,18 @@
 //! Provides zero-runtime-cost static checks enforced during Zig comptime evaluation:
 //! - `assertNoPointers` / `hasPointers`: recursively rejects raw pointers, slices,
 //!   optionals-of-pointers, and `std.mem.Allocator`.
-//! - `assertPod` / `isPod`: verifies fixed-layout plain-old-data (`extern`/`packed`)
-//!   ring and wire structs with no pointers and `@sizeOf(T) > 0`.
-//! - `assertNoEscapeReturn` / `withScratch`: escape-proof scratch arena wrapper that
-//!   statically rejects pointer/slice returns before `arena.reset(.retain_capacity)`.
+//! - `assertPod` / `isPod` / `podDiagnostic`: verifies fixed-layout plain-old-data
+//!   (`extern`/`packed`) ring and wire structs with no pointers and `@sizeOf(T) > 0`.
+//! - `assertNoEscapeReturn` / `assertSafeScratchArgs` / `withScratch`: escape-proof
+//!   scratch arena wrapper that statically rejects pointer/slice returns, mutable
+//!   out-pointer or allocator/arena arguments, and re-entrant arena use before
+//!   `arena.reset(.retain_capacity)`.
 //! - `Handle(Tag)`: nominal generational handle (`index: u32`, `generation: u32`)
 //!   preventing cross-pool handle mixups at compile time.
 
 const std = @import("std");
+
+threadlocal var active_scratch_arena: ?*const std.heap.ArenaAllocator = null;
 
 /// Returns `true` if `T` is `std.mem.Allocator`, a pointer/slice, or transitively
 /// contains any pointer, slice, optional-of-pointer, or allocator field.
@@ -57,12 +61,12 @@ pub fn assertNoPointers(comptime T: type) void {
             .vector => |vec| assertNoPointers(vec.child),
             .error_union => |eu| assertNoPointers(eu.payload),
             .@"struct" => |s| {
-                inline for (s.fields) |field| {
+                for (s.fields) |field| {
                     assertNoPointers(field.type);
                 }
             },
             .@"union" => |u| {
-                inline for (u.fields) |field| {
+                for (u.fields) |field| {
                     assertNoPointers(field.type);
                 }
             },
@@ -77,35 +81,47 @@ pub fn assertNoPointers(comptime T: type) void {
     }
 }
 
+/// Returns a human-readable diagnostic explaining why `T` is not a valid POD type,
+/// or `null` if `T` is a valid non-zero-sized, pointer-free, fixed-layout POD type.
+/// Switches on `@typeInfo(T)` before calling `@sizeOf(T)` so comptime-only and
+/// unsized types return cleanly without triggering a compile error.
+pub fn podDiagnostic(comptime T: type) ?[]const u8 {
+    if (T == std.mem.Allocator) return "std.mem.Allocator is not POD";
+
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool => if (@sizeOf(T) == 0) "zero-sized primitive type is not POD" else null,
+        .@"enum" => if (@sizeOf(T) == 0) "zero-sized enum type is not POD" else null,
+        .array => |arr| if (arr.len == 0) "zero-length array is not POD" else podDiagnostic(arr.child),
+        .vector => |vec| if (vec.len == 0) "zero-length vector is not POD" else podDiagnostic(vec.child),
+        .@"struct" => |s| blk: {
+            if (s.layout != .@"extern" and s.layout != .@"packed") {
+                break :blk "struct must have extern or packed layout";
+            }
+            if (@sizeOf(T) == 0) break :blk "zero-sized struct is not POD";
+            inline for (s.fields) |field| {
+                if (podDiagnostic(field.type)) |reason| break :blk reason;
+            }
+            break :blk null;
+        },
+        .@"union" => |u| blk: {
+            if (u.layout != .@"extern" and u.layout != .@"packed") {
+                break :blk "union must have extern or packed layout";
+            }
+            if (u.tag_type != null) break :blk "tagged union is not POD";
+            if (@sizeOf(T) == 0) break :blk "zero-sized union is not POD";
+            inline for (u.fields) |field| {
+                if (podDiagnostic(field.type)) |reason| break :blk reason;
+            }
+            break :blk null;
+        },
+        else => "type is not a fixed-layout POD type",
+    };
+}
+
 /// Returns `true` if `T` is a non-zero-sized, pointer-free, fixed-layout plain-old-data
 /// type suitable for shared-memory rings, wire headers, or C-ABI value structs.
 pub fn isPod(comptime T: type) bool {
-    if (T == std.mem.Allocator) return false;
-
-    return switch (@typeInfo(T)) {
-        .int, .float, .bool => @sizeOf(T) > 0,
-        .@"enum" => @sizeOf(T) > 0,
-        .array => |arr| arr.len > 0 and isPod(arr.child),
-        .vector => |vec| vec.len > 0 and isPod(vec.child),
-        .@"struct" => |s| blk: {
-            if (s.layout != .@"extern" and s.layout != .@"packed") break :blk false;
-            if (@sizeOf(T) == 0) break :blk false;
-            inline for (s.fields) |field| {
-                if (!isPod(field.type)) break :blk false;
-            }
-            break :blk true;
-        },
-        .@"union" => |u| blk: {
-            if (u.layout != .@"extern" and u.layout != .@"packed") break :blk false;
-            if (u.tag_type != null) break :blk false;
-            if (@sizeOf(T) == 0) break :blk false;
-            inline for (u.fields) |field| {
-                if (!isPod(field.type)) break :blk false;
-            }
-            break :blk true;
-        },
-        else => false,
-    };
+    return podDiagnostic(T) == null;
 }
 
 /// Compile-time assertion that `T` is a plain-old-data ring/wire type:
@@ -113,8 +129,58 @@ pub fn isPod(comptime T: type) bool {
 pub fn assertPod(comptime T: type) void {
     comptime {
         assertNoPointers(T);
-        if (!isPod(T)) {
-            @compileError("comptime_safety.assertPod: type '" ++ @typeName(T) ++ "' must be a non-zero-sized fixed-layout (extern/packed) POD type with no pointers");
+        if (podDiagnostic(T)) |reason| {
+            @compileError("comptime_safety.assertPod: type '" ++ @typeName(T) ++ "' is not POD (" ++ reason ++ ")");
+        }
+    }
+}
+
+/// Returns `true` if `T` is safe to pass as an argument into `withScratch`.
+/// Recursively inspects `.pointer` child types so mutable out-pointers,
+/// `std.mem.Allocator` / `std.heap.ArenaAllocator` handles, opaque handles,
+/// and `*const`/`[]const` wrappers containing them are all rejected.
+pub fn isSafeScratchArg(comptime T: type) bool {
+    if (T == std.mem.Allocator or T == std.heap.ArenaAllocator) return false;
+
+    return switch (@typeInfo(T)) {
+        .pointer => |p| blk: {
+            if (!p.is_const) break :blk false;
+            break :blk isSafeScratchArg(p.child);
+        },
+        .optional => |opt| isSafeScratchArg(opt.child),
+        .array => |arr| isSafeScratchArg(arr.child),
+        .vector => |vec| isSafeScratchArg(vec.child),
+        .error_union => |eu| isSafeScratchArg(eu.payload),
+        .@"struct" => |s| blk: {
+            inline for (s.fields) |field| {
+                if (!isSafeScratchArg(field.type)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |u| blk: {
+            inline for (u.fields) |field| {
+                if (!isSafeScratchArg(field.type)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"opaque" => false,
+        else => true,
+    };
+}
+
+/// Compile-time assertion that every element of tuple `ArgsT` is safe to pass
+/// to `withScratch` (no mutable out-pointers, allocator/arena handles, or
+/// `*const`/`[]const` wrappers containing them).
+pub fn assertSafeScratchArgs(comptime ArgsT: type) void {
+    comptime {
+        const info = @typeInfo(ArgsT);
+        if (info != .@"struct" or !info.@"struct".is_tuple) {
+            @compileError("comptime_safety.assertSafeScratchArgs: args must be a tuple, got '" ++ @typeName(ArgsT) ++ "'");
+        }
+        for (info.@"struct".fields) |field| {
+            if (!isSafeScratchArg(field.type)) {
+                @compileError("comptime_safety.assertSafeScratchArgs: scratch arg type '" ++ @typeName(field.type) ++ "' may allow mutable out-pointer or allocator/arena escape");
+            }
         }
     }
 }
@@ -172,19 +238,42 @@ fn CallArgsTuple(comptime Fn: anytype, comptime ArgsT: type) type {
 
 /// Executes `workFn(arena.allocator(), args...)` and resets `arena` (retaining capacity)
 /// before returning. Statically rejects any `workFn` whose return type contains pointers,
-/// slices, optionals-of-pointers, or `std.mem.Allocator`, making arena use-after-reset
-/// impossible by construction.
+/// slices, optionals-of-pointers, or `std.mem.Allocator`, rejects unsafe scratch arguments
+/// (mutable out-pointers, allocator/arena handles, and `*const`/`[]const` wrappers containing
+/// them), and guards against re-entrant use of the same `ArenaAllocator` on the current thread.
 pub fn withScratch(
     arena: *std.heap.ArenaAllocator,
     comptime workFn: anytype,
     args: anytype,
 ) ReturnTypeOf(workFn) {
     comptime assertNoEscapeReturn(workFn);
-    defer _ = arena.reset(.retain_capacity);
-
     const ArgsT = @TypeOf(args);
+    comptime assertSafeScratchArgs(ArgsT);
+
+    const CallArgsT = CallArgsTuple(workFn, ArgsT);
+    comptime {
+        const call_fields = @typeInfo(CallArgsT).@"struct".fields;
+        for (call_fields[1..]) |field| {
+            if (!isSafeScratchArg(field.type)) {
+                @compileError("comptime_safety.withScratch: workFn parameter type '" ++ @typeName(field.type) ++ "' may allow mutable out-pointer or allocator/arena escape");
+            }
+        }
+    }
+
+    if (active_scratch_arena) |active| {
+        if (active == arena) {
+            @panic("comptime_safety.withScratch: re-entrant use of the same ArenaAllocator");
+        }
+    }
+    const prev_arena = active_scratch_arena;
+    active_scratch_arena = arena;
+    defer {
+        active_scratch_arena = prev_arena;
+        _ = arena.reset(.retain_capacity);
+    }
+
     const args_len = @typeInfo(ArgsT).@"struct".fields.len;
-    var call_args: CallArgsTuple(workFn, ArgsT) = undefined;
+    var call_args: CallArgsT = undefined;
     call_args[0] = arena.allocator();
     inline for (0..args_len) |i| {
         call_args[i + 1] = args[i];
@@ -263,6 +352,14 @@ const TestStructWithAllocator = struct {
     count: usize,
 };
 
+const TestStructWithArena = struct {
+    arena: std.heap.ArenaAllocator,
+};
+
+const TestConstWrapperWithMutPtr = struct {
+    out: *[]const u8,
+};
+
 const TestEmptyExtern = extern struct {};
 
 const ConnPoolTag = struct {};
@@ -283,6 +380,11 @@ fn scratchZeroArgs(alloc: std.mem.Allocator) !u32 {
     var sum: u32 = 0;
     for (buf) |b| sum += b;
     return sum;
+}
+
+fn scratchObserveActive(alloc: std.mem.Allocator) !bool {
+    _ = try alloc.alloc(u8, 8);
+    return active_scratch_arena != null;
 }
 
 fn escapingSliceFn(_: std.mem.Allocator) []const u8 {
@@ -324,7 +426,7 @@ test "assertNoPointers and hasPointers accept value types and reject pointers/al
     try std.testing.expect(hasPointers(anyerror![]u8));
 }
 
-test "assertPod and isPod validate fixed-layout POD structs and reject non-POD types" {
+test "assertPod, isPod, and podDiagnostic handle POD, non-POD, comptime-only, and unsized types" {
     comptime {
         assertPod(u64);
         assertPod(TestPodHeader);
@@ -336,6 +438,7 @@ test "assertPod and isPod validate fixed-layout POD structs and reject non-POD t
     try std.testing.expect(isPod(TestPodHeader));
     try std.testing.expect(isPod(TestPackedFlags));
     try std.testing.expect(isPod(Handle(ConnPoolTag)));
+    try std.testing.expect(podDiagnostic(TestPodHeader) == null);
 
     try std.testing.expect(!isPod(void));
     try std.testing.expect(!isPod(TestEmptyExtern));
@@ -344,9 +447,54 @@ test "assertPod and isPod validate fixed-layout POD structs and reject non-POD t
     try std.testing.expect(!isPod(TestStructWithAllocator));
     try std.testing.expect(!isPod(*u8));
     try std.testing.expect(!isPod([]const u8));
+
+    // Comptime-only and unsized types must return false / diagnostic cleanly without @sizeOf compile error.
+    try std.testing.expect(!isPod(comptime_int));
+    try std.testing.expect(!isPod(comptime_float));
+    try std.testing.expect(!isPod(type));
+    try std.testing.expect(!isPod(anyopaque));
+    try std.testing.expect(!isPod(noreturn));
+    try std.testing.expect(podDiagnostic(comptime_int) != null);
+    try std.testing.expect(podDiagnostic(type) != null);
+    try std.testing.expect(podDiagnostic(anyopaque) != null);
 }
 
-test "assertNoEscapeReturn and withScratch execute safely and reset arena" {
+test "isSafeScratchArg and assertSafeScratchArgs reject mutable out-pointers, allocators, and const wrappers containing them" {
+    comptime {
+        assertSafeScratchArgs(struct { []const u8, u64 });
+        assertSafeScratchArgs(struct { *const TestPodHeader, ?[]const u8 });
+        assertSafeScratchArgs(struct { []const TestStructWithSlice });
+    }
+
+    // Safe immutable inputs
+    try std.testing.expect(isSafeScratchArg(u64));
+    try std.testing.expect(isSafeScratchArg([]const u8));
+    try std.testing.expect(isSafeScratchArg(*const [4]u8));
+    try std.testing.expect(isSafeScratchArg(*const TestPodHeader));
+    try std.testing.expect(isSafeScratchArg(TestStructWithSlice));
+    try std.testing.expect(isSafeScratchArg([]const TestStructWithSlice));
+
+    // Direct mutable pointers and allocator/arena handles
+    try std.testing.expect(!isSafeScratchArg(*u8));
+    try std.testing.expect(!isSafeScratchArg([]u8));
+    try std.testing.expect(!isSafeScratchArg(?*u8));
+    try std.testing.expect(!isSafeScratchArg(std.mem.Allocator));
+    try std.testing.expect(!isSafeScratchArg(std.heap.ArenaAllocator));
+    try std.testing.expect(!isSafeScratchArg(TestStructWithAllocator));
+    try std.testing.expect(!isSafeScratchArg(TestStructWithArena));
+
+    // Const pointers/slices wrapping mutable pointers or allocator/arena handles
+    try std.testing.expect(!isSafeScratchArg(*const *u8));
+    try std.testing.expect(!isSafeScratchArg([]const *u8));
+    try std.testing.expect(!isSafeScratchArg(*const []u8));
+    try std.testing.expect(!isSafeScratchArg(*const std.mem.Allocator));
+    try std.testing.expect(!isSafeScratchArg(*const std.heap.ArenaAllocator));
+    try std.testing.expect(!isSafeScratchArg(*const TestConstWrapperWithMutPtr));
+    try std.testing.expect(!isSafeScratchArg([]const TestStructWithOptionalPtr));
+    try std.testing.expect(!isSafeScratchArg(*const anyopaque));
+}
+
+test "assertNoEscapeReturn and withScratch execute safely, track active_scratch_arena, and reset arena" {
     comptime {
         assertNoEscapeReturn(scratchSumBytes);
         assertNoEscapeReturn(scratchZeroArgs);
@@ -359,6 +507,11 @@ test "assertNoEscapeReturn and withScratch execute safely and reset arena" {
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+
+    try std.testing.expect(active_scratch_arena == null);
+    const was_active = try withScratch(&arena, scratchObserveActive, .{});
+    try std.testing.expect(was_active);
+    try std.testing.expect(active_scratch_arena == null);
 
     const sum = try withScratch(&arena, scratchSumBytes, .{ "ABC", 2 });
     try std.testing.expectEqual(@as(u64, (65 + 66 + 67) * 2), sum);

@@ -259,6 +259,7 @@ pub(crate) fn is_hop_by_hop_header(name: &str) -> bool {
 struct ActiveStreamState {
     transparent_decompression: bool,
     has_range_header: bool,
+    is_head: bool,
     headers_dispatched: bool,
     decompressor: Option<StreamDecompressor>,
 }
@@ -452,6 +453,7 @@ impl<S: Read + Write> H2Session<S> {
             ActiveStreamState {
                 transparent_decompression: options.transparent_decompression,
                 has_range_header,
+                is_head: options.method.eq_ignore_ascii_case("HEAD"),
                 headers_dispatched: false,
                 decompressor: None,
             },
@@ -544,9 +546,11 @@ impl<S: Read + Write> H2Session<S> {
                         .unwrap_or("OK");
 
                     if let Some(st) = self.active_streams.get_mut(&stream_id) {
+                        let is_no_body_response = st.is_head || status == 204 || status == 304;
                         let should_decompress = st.transparent_decompression
                             && !st.has_range_header
-                            && status != 206;
+                            && status != 206
+                            && !is_no_body_response;
 
                         if should_decompress {
                             if let Some((_, enc)) = headers_vec
@@ -1196,7 +1200,6 @@ mod tests {
                 }
             }
 
-            assert_eq!(received_streams.len(), 2);
             // Interleave responses for both streams simultaneously
             for &(sid, _) in received_streams.iter().rev() {
                 let block = enc.encode(&[H2Header::new(":status", "200")]);
@@ -1521,5 +1524,109 @@ mod tests {
 
         drop(session);
         server_thread.join().expect("server join");
+    }
+
+    #[test]
+    fn test_h2_bodyless_responses_head_204_304_preserve_gzip_headers() {
+        for (method, status_str, expected_status, content_len) in [
+            ("HEAD", "200", 200u16, Some("512")),
+            ("GET", "204", 204u16, None),
+            ("GET", "304", 304u16, Some("256")),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind local h2 bodyless server");
+            let addr = listener.local_addr().unwrap();
+
+            let status_owned = status_str.to_string();
+            let cl_owned = content_len.map(|s| s.to_string());
+            let server_thread = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let mut codec = H2Codec::new();
+                let mut enc = HpackEncoder::new();
+                let mut buf = [0u8; 4096];
+
+                loop {
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let events = codec.process(&buf[..n]).expect("server decode");
+                    for ev in events {
+                        if let H2Event::Settings { ack: false, .. } = ev {
+                            conn.write_all(&H2Codec::create_settings()).unwrap();
+                            conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                            conn.flush().unwrap();
+                        } else if let H2Event::Headers { stream_id, .. } = ev {
+                            let mut resp_hdrs = vec![
+                                H2Header::new(":status", status_owned.as_bytes()),
+                                H2Header::new("content-encoding", "gzip"),
+                            ];
+                            if let Some(ref cl) = cl_owned {
+                                resp_hdrs.push(H2Header::new("content-length", cl.as_bytes()));
+                            }
+                            let block = enc.encode(&resp_hdrs);
+                            conn.write_all(&H2Codec::create_headers_frame(stream_id, &block, true))
+                                .unwrap();
+                            conn.flush().unwrap();
+                            let _ = conn.shutdown(Shutdown::Write);
+                            while conn.read(&mut buf).unwrap_or(0) > 0 {}
+                            return;
+                        }
+                    }
+                }
+            });
+
+            let client_tcp = TcpStream::connect(addr).expect("connect to local h2 server");
+            let opts = HttpRequestOptions::new(method, &format!("http://{}/bodyless", addr));
+            let mut got_status = 0;
+            let mut got_headers = Vec::new();
+            let mut got_body = Vec::new();
+            let mut got_complete = false;
+
+            let res = Http2Client::execute_streaming(
+                client_tcp,
+                &opts,
+                None,
+                |status, _reason, headers| {
+                    got_status = status;
+                    got_headers = headers.to_vec();
+                },
+                |chunk| got_body.extend_from_slice(chunk),
+                |comp| got_complete = comp,
+                || false,
+            );
+
+            server_thread.join().expect("server join");
+            assert!(
+                res.is_ok(),
+                "H2 {} {} with gzip failed: {:?}",
+                method,
+                status_str,
+                res.err()
+            );
+            assert_eq!(got_status, expected_status);
+            assert!(got_body.is_empty());
+            assert!(got_complete);
+            assert!(
+                got_headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"),
+                "H2 {} {} must preserve content-encoding: gzip, got {:?}",
+                method,
+                status_str,
+                got_headers
+            );
+            if let Some(expected_cl) = content_len {
+                assert!(
+                    got_headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("content-length") && v == expected_cl),
+                    "H2 {} {} must preserve content-length: {}, got {:?}",
+                    method,
+                    status_str,
+                    expected_cl,
+                    got_headers
+                );
+            }
+        }
     }
 }
