@@ -1200,6 +1200,7 @@ mod tests {
                 }
             }
 
+            assert_eq!(received_streams.len(), 2);
             // Interleave responses for both streams simultaneously
             for &(sid, _) in received_streams.iter().rev() {
                 let block = enc.encode(&[H2Header::new(":status", "200")]);
