@@ -232,7 +232,7 @@ const DeflateDecoder = struct {
 extern fn znet_brotli_decoder_new() ?*anyopaque;
 extern fn znet_brotli_decoder_feed(
     handle: *anyopaque,
-    input: [*]const u8,
+    input: ?[*]const u8,
     input_len: usize,
     out_buf: [*]u8,
     out_cap: usize,
@@ -244,7 +244,7 @@ extern fn znet_brotli_decoder_free(handle: *anyopaque) void;
 extern fn znet_zstd_decoder_new() ?*anyopaque;
 extern fn znet_zstd_decoder_feed(
     handle: *anyopaque,
-    input: [*]const u8,
+    input: ?[*]const u8,
     input_len: usize,
     out_buf: [*]u8,
     out_cap: usize,
@@ -260,34 +260,44 @@ const BrotliDecoder = struct {
     fn wrap(sink: Sink) error{OutOfMemory}!Decoder {
         const h = znet_brotli_decoder_new() orelse return error.OutOfMemory;
         const state = try std.heap.c_allocator.create(BrotliDecoder);
-        state.* = .{ .handle = h.?, .sink = sink };
+        state.* = .{ .handle = h, .sink = sink };
         return Decoder{ .ptr = state, .vtable = &vtable };
+    }
+
+    fn drainOutput(self: *BrotliDecoder) anyerror!void {
+        var out_buf: [64 * 1024]u8 = undefined;
+        while (true) {
+            var produced: usize = 0;
+            const rc = znet_brotli_decoder_feed(self.handle, null, 0, &out_buf, out_buf.len, &produced);
+            if (rc != 0) return error.DecompressionFailed;
+            if (produced == 0) break;
+            try self.sink.write(out_buf[0..produced]);
+            if (produced < out_buf.len) break;
+        }
     }
 
     fn feedImpl(ptr: *anyopaque, input: []const u8) anyerror!void {
         const self: *BrotliDecoder = @ptrCast(@alignCast(ptr));
-        var in_offset: usize = 0;
+        if (input.len == 0) return;
         var out_buf: [64 * 1024]u8 = undefined;
-        while (in_offset < input.len) {
-            var produced: usize = 0;
-            const rc = znet_brotli_decoder_feed(
-                self.handle,
-                input[in_offset..].ptr,
-                input.len - in_offset,
-                &out_buf,
-                out_buf.len,
-                &produced,
-            );
-            if (rc != 0) return error.DecompressionFailed;
-            if (produced > 0) try self.sink.write(out_buf[0..produced]);
-            if (produced == 0) return error.DecompressionStalled;
-            in_offset += produced; // FFI returns bytes consumed in `produced` for brotli wrapper
-        }
+        var produced: usize = 0;
+        const rc = znet_brotli_decoder_feed(
+            self.handle,
+            input.ptr,
+            input.len,
+            &out_buf,
+            out_buf.len,
+            &produced,
+        );
+        if (rc != 0) return error.DecompressionFailed;
+        if (produced > 0) try self.sink.write(out_buf[0..produced]);
+        if (produced == out_buf.len) try self.drainOutput();
     }
 
     fn finishImpl(ptr: *anyopaque) anyerror!void {
         const self: *BrotliDecoder = @ptrCast(@alignCast(ptr));
         if (znet_brotli_decoder_finish(self.handle) != 0) return error.DecompressionFailed;
+        try self.drainOutput();
     }
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -310,34 +320,44 @@ const ZstdDecoder = struct {
     fn wrap(sink: Sink) error{OutOfMemory}!Decoder {
         const h = znet_zstd_decoder_new() orelse return error.OutOfMemory;
         const state = try std.heap.c_allocator.create(ZstdDecoder);
-        state.* = .{ .handle = h.?, .sink = sink };
+        state.* = .{ .handle = h, .sink = sink };
         return Decoder{ .ptr = state, .vtable = &vtable };
+    }
+
+    fn drainOutput(self: *ZstdDecoder) anyerror!void {
+        var out_buf: [64 * 1024]u8 = undefined;
+        while (true) {
+            var produced: usize = 0;
+            const rc = znet_zstd_decoder_feed(self.handle, null, 0, &out_buf, out_buf.len, &produced);
+            if (rc != 0) return error.DecompressionFailed;
+            if (produced == 0) break;
+            try self.sink.write(out_buf[0..produced]);
+            if (produced < out_buf.len) break;
+        }
     }
 
     fn feedImpl(ptr: *anyopaque, input: []const u8) anyerror!void {
         const self: *ZstdDecoder = @ptrCast(@alignCast(ptr));
-        var in_offset: usize = 0;
+        if (input.len == 0) return;
         var out_buf: [64 * 1024]u8 = undefined;
-        while (in_offset < input.len) {
-            var produced: usize = 0;
-            const rc = znet_zstd_decoder_feed(
-                self.handle,
-                input[in_offset..].ptr,
-                input.len - in_offset,
-                &out_buf,
-                out_buf.len,
-                &produced,
-            );
-            if (rc != 0) return error.DecompressionFailed;
-            if (produced > 0) try self.sink.write(out_buf[0..produced]);
-            if (produced == 0) return error.DecompressionStalled;
-            in_offset += produced;
-        }
+        var produced: usize = 0;
+        const rc = znet_zstd_decoder_feed(
+            self.handle,
+            input.ptr,
+            input.len,
+            &out_buf,
+            out_buf.len,
+            &produced,
+        );
+        if (rc != 0) return error.DecompressionFailed;
+        if (produced > 0) try self.sink.write(out_buf[0..produced]);
+        if (produced == out_buf.len) try self.drainOutput();
     }
 
     fn finishImpl(ptr: *anyopaque) anyerror!void {
         const self: *ZstdDecoder = @ptrCast(@alignCast(ptr));
         if (znet_zstd_decoder_finish(self.handle) != 0) return error.DecompressionFailed;
+        try self.drainOutput();
     }
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -416,7 +436,7 @@ pub fn detectEncoding(headers: []const u8) Encoding {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], &.{ ' ', '\t' });
         if (std.ascii.eqlIgnoreCase(name, "content-encoding")) {
-            return Encoding.parse(line[colon + 1..]);
+            return Encoding.parse(line[colon + 1 ..]);
         }
     }
     return .identity;

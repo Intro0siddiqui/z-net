@@ -58,12 +58,16 @@ pub extern "C" fn znet_brotli_decoder_feed(
     out_cap: usize,
     out_produced: *mut usize,
 ) -> c_int {
-    if handle.is_null() || input.is_null() || out_buf.is_null() || out_produced.is_null() {
+    if handle.is_null() || (input.is_null() && input_len > 0) || out_buf.is_null() || out_produced.is_null() {
         return -1;
     }
     unsafe {
         let state = &mut *(handle as *mut BrotliDecoderState);
-        let in_slice = std::slice::from_raw_parts(input, input_len);
+        let in_slice = if input_len > 0 {
+            std::slice::from_raw_parts(input, input_len)
+        } else {
+            &[]
+        };
         let out_slice = std::slice::from_raw_parts_mut(out_buf, out_cap);
 
         if !in_slice.is_empty() {
@@ -135,12 +139,16 @@ pub extern "C" fn znet_zstd_decoder_feed(
     out_cap: usize,
     out_produced: *mut usize,
 ) -> c_int {
-    if handle.is_null() || input.is_null() || out_buf.is_null() || out_produced.is_null() {
+    if handle.is_null() || (input.is_null() && input_len > 0) || out_buf.is_null() || out_produced.is_null() {
         return -1;
     }
     unsafe {
         let state = &mut *(handle as *mut ZstdDecoderState);
-        let in_slice = std::slice::from_raw_parts(input, input_len);
+        let in_slice = if input_len > 0 {
+            std::slice::from_raw_parts(input, input_len)
+        } else {
+            &[]
+        };
         let out_slice = std::slice::from_raw_parts_mut(out_buf, out_cap);
 
         if !in_slice.is_empty() {
