@@ -1,5 +1,5 @@
 //! z_network_bridge - Rust FFI Integration Layer
-//! 
+//!
 //! Provides zero-copy bridge between Rust lean-net engine and Zig orchestration.
 //! All data passes through without heap allocation.
 
@@ -76,7 +76,7 @@ pub const DNS_BUFFER_SIZE: usize = 512;
 /// Create network engine
 extern fn net_engine_create() NetEngineHandle;
 
-/// Destroy network engine  
+/// Destroy network engine
 extern fn net_engine_destroy(handle: NetEngineHandle) void;
 
 /// Connect to host:port

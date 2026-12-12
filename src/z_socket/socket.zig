@@ -39,7 +39,7 @@ pub const Socket = struct {
 
     pub fn create(io_ctx: *std.Io, domain: net.IpAddress.Family, sock_type: std.Io.SocketType) SocketError!Self {
         const handle = io_ctx.socket(domain, sock_type) catch return error.SocketCreationFailed;
-        
+
         return Self{
             .handle = handle,
         };
@@ -119,7 +119,7 @@ pub const SocketPair = struct {
 
     pub fn create(io_ctx: *std.Io) SocketError!SocketPair {
         const handles = io_ctx.socketpair(.unix, .stream) catch return error.SocketCreationFailed;
-        
+
         return SocketPair{
             .client = Socket{ .handle = handles[0] },
             .server = Socket{ .handle = handles[1] },
@@ -165,7 +165,7 @@ pub const ConnectionPool = struct {
         // Create new connection
         const addr = net.IpAddress.parseIp4(host, port) catch return error.SocketCreationFailed;
         var socket = try Socket.create(io_ctx, .inet, .stream);
-        
+
         const options = SocketOptions{
             .keep_alive = true,
             .tcp_no_delay = true,
@@ -173,7 +173,7 @@ pub const ConnectionPool = struct {
             .send_timeout = self.connection_timeout,
         };
         try socket.setOptions(io_ctx, options);
-        
+
         try socket.connect(io_ctx, addr);
 
         // Store in pool
@@ -182,7 +182,7 @@ pub const ConnectionPool = struct {
             .last_used = std.time.timestamp(),
             .in_use = true,
         };
-        
+
         try self.connections.put(key, entry);
         return socket;
     }

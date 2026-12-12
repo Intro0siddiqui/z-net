@@ -1,18 +1,18 @@
 //! z-net - Root Module
-//! 
+//!
 //! This is the main entry point for z-net v1.0
-//! 
+//!
 //! ## Overview
-//! 
+//!
 //! z-net is a high-performance, modular networking stack
 //! designed for the z-net browser project. It provides a complete solution for
 //! HTTP/HTTPS communications with advanced features like caching, DNS over HTTPS,
 //! TLS 1.3, and connection pooling.
 //!
 //! ## Architecture
-//! 
+//!
 //! The stack is composed of the following layers:
-//! 
+//!
 //! - **z_socket** - Raw TCP/UDP I/O layer (Zig)
 //! - **z_tls** - TLS 1.3 with mbedTLS (Zig/C)
 //! - **z_dns** - DNS resolution with DoH/DoT support (Zig)
@@ -37,14 +37,14 @@
 //!
 //!     var fetch = try znet.Fetch.init(allocator);
 //!     defer fetch.deinit();
-//!     
+//!
 //!     var options = znet.FetchOptions.init(allocator);
 //!     defer options.deinit();
 //!     try options.headers.put("User-Agent", "MyApp/1.0");
-//!     
+//!
 //!     const response = try fetch.get("https://example.com", options);
 //!     defer response.deinit();
-//!     
+//!
 //!     if (response.status == 200) {
 //!         std.log.info("Status: {d}", .{response.status});
 //!         if (response.body) |body| {
@@ -191,7 +191,7 @@ pub fn init(_: std.mem.Allocator) !void {
         VERSION_MINOR,
         VERSION_PATCH,
     });
-    
+
     std.log.info("Compiler: {}", .{BuildInfo.COMPILER});
     std.log.info("Target: {}", .{BuildInfo.TARGET});
     std.log.info("Features: TLS={}, DNS={}, HTTP={}, Cache={}, Pipeline={}, Policy={}, EventLoop={}, Storage={}, WebSocket={}, ServiceWorker={}, Compression={}, Proxy={}, WebTransport={}, NTLM={}", .{
@@ -218,31 +218,31 @@ pub fn checkCapabilities() !void {
     if (!FEATURES.HAS_TLS) {
         std.log.warn("TLS support not available on this platform", .{});
     }
-    
+
     if (!FEATURES.HAS_PIPELINE) {
         std.log.warn("Async pipeline not available on this platform", .{});
     }
-    
+
     if (!FEATURES.HAS_POLICY) {
         std.log.warn("Browser policy engine not available", .{});
     }
-    
+
     if (!FEATURES.HAS_EVENT_LOOP) {
         std.log.warn("Web API event loop not available", .{});
     }
-    
+
     if (!FEATURES.HAS_STORAGE) {
         std.log.warn("Browser storage bridge not available", .{});
     }
-    
+
     if (!FEATURES.HAS_WEBSOCKET) {
         std.log.warn("WebSocket protocol implementation not available", .{});
     }
-    
+
     if (!FEATURES.HAS_SERVICE_WORKER) {
         std.log.warn("Service Worker implementation not available", .{});
     }
-    
+
     // Platform-specific checks
     switch (builtin.os.tag) {
         .linux, .android => {
@@ -280,7 +280,7 @@ pub fn getPerformanceStats() struct {
 pub fn healthCheck() !bool {
     // Perform basic functionality checks
     if (!FEATURES.HAS_SOCKET) return false;
-    
+
     // More comprehensive health checks would be implemented here
     return true;
 }
@@ -288,34 +288,34 @@ pub fn healthCheck() !bool {
 // Benchmark helper
 pub fn runBenchmark() !void {
     std.log.info("Running z-net benchmark...", .{});
-    
+
     // DNS resolution benchmark
     std.log.info("Testing DNS resolution...", .{});
-    
-    // TLS handshake benchmark  
+
+    // TLS handshake benchmark
     std.log.info("Testing TLS handshake...", .{});
-    
+
     // HTTP request benchmark
     std.log.info("Testing HTTP requests...", .{});
-    
+
     // Caching benchmark
     std.log.info("Testing cache performance...", .{});
-    
+
     std.log.info("Benchmark completed!", .{});
 }
 
 // Example usage demonstration
 pub fn example() !void {
     std.log.info("=== z-net Example ===", .{});
-    
+
     // Initialize
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
-    
+
     try init(allocator);
     try checkCapabilities();
-    
+
     // Basic DNS resolution example
     std.log.info("\n1. DNS Resolution Example:", .{});
     // For demonstration purposes, using undefined as a placeholder for a real std.Io implementation.
@@ -323,72 +323,72 @@ pub fn example() !void {
     var io_ctx_placeholder: std.Io = undefined;
     var dns_cache = DnsCache.init(undefined, allocator, .{}, &io_ctx_placeholder);
     defer dns_cache.cache.deinit();
-    
+
     var resolver = DnsResolver.init(allocator, &io_ctx_placeholder, &dns_cache);
-    
+
     const google_query = .{
         .name = "google.com",
         .record_type = .A,
     };
-    
+
     const result = resolver.resolve(google_query) catch |err| {
         std.log.err("DNS resolution failed: {}", .{err});
         return;
     };
-    
+
     if (result.len > 0) {
         std.log.info("✅ Google DNS: {} addresses found", .{result.len});
     } else {
         std.log.warn("⚠️ No DNS records found", .{});
     }
-    
+
     // Basic HTTP example
     std.log.info("\n2. HTTP Request Example:", .{});
-    
+
     // This would integrate with the HTTP layer
     std.log.info("📤 Ready for HTTP requests", .{});
-    
+
     // Performance stats
     std.log.info("\n3. Performance Statistics:", .{});
     const stats = getPerformanceStats();
     std.log.info("Memory Usage: {} bytes", .{stats.memory_usage});
     std.log.info("Cache Hit Rate: {:.2}%", .{stats.cache_hit_rate * 100.0});
-    
+
     std.log.info("\n🎉 Example completed successfully!", .{});
 }
 
 // Test suite runner
 pub fn runTests() !void {
     std.log.info("Running z-net tests...", .{});
-    
+
     // Health check
     const healthy = try healthCheck();
     if (!healthy) {
         std.log.err("❌ Health check failed", .{});
         return error.HealthCheckFailed;
     }
-    
+
     std.log.info("✅ Health check passed", .{});
-    
+
     // Run component tests
     std.log.info("🔧 Running component tests...", .{});
-    
+
     // Test DNS
     std.log.info("  🌐 DNS layer: Testing...", .{});
     // DNS tests would go here
-    
+
     // Test TLS
     std.log.info("  🔒 TLS layer: Testing...", .{});
     // TLS tests would go here
-    
+
     // Test HTTP
     std.log.info("  📄 HTTP layer: Testing...", .{});
     // HTTP tests would go here
-    
+
     // Test Cache
     std.log.info("  💾 Cache layer: Testing...", .{});
     // Cache tests would go here
-    
+
     std.log.info("✅ All tests passed!", .{});
 }
 
@@ -400,7 +400,7 @@ pub fn validateConfig(config: anytype) !void {
             return error.InvalidMaxConnections;
         }
     }
-    
+
     if (@hasField(@TypeOf(config), "timeout")) {
         if (config.timeout < 1000 or config.timeout > 300000) {
             return error.InvalidTimeout;
@@ -423,14 +423,13 @@ pub const ZNetError = error{
 pub fn formatVersion(buffer: []u8) ![]u8 {
     return std.fmt.bufPrint(buffer, "z-net v{}.{}.{}", .{
         VERSION_MAJOR,
-        VERSION_MINOR, 
+        VERSION_MINOR,
         VERSION_PATCH,
     });
 }
 
 pub fn formatBuildInfo(buffer: []u8) ![]u8 {
-    return std.fmt.bufPrint(buffer, 
-        "Compiler: {}\nTarget: {}\nArch: {}\nOS: {}\nOptimize: {}\n", .{
+    return std.fmt.bufPrint(buffer, "Compiler: {}\nTarget: {}\nArch: {}\nOS: {}\nOptimize: {}\n", .{
         BuildInfo.COMPILER,
         BuildInfo.TARGET,
         BuildInfo.ARCH,

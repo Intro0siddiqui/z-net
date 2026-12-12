@@ -17,13 +17,12 @@ pub fn build(b: *std.Build) void {
 
     const cargo_build = if (target_triple) |triple|
         b.addSystemCommand(&.{
-            "cargo", "build", "--release", "--lib",
-            "--manifest-path", "engine/Cargo.toml",
-            "--target", triple,
+            "cargo",           "build",             "--release", "--lib",
+            "--manifest-path", "engine/Cargo.toml", "--target",  triple,
         })
     else
         b.addSystemCommand(&.{
-            "cargo", "build", "--release", "--lib",
+            "cargo",           "build",             "--release", "--lib",
             "--manifest-path", "engine/Cargo.toml",
         });
 
@@ -157,7 +156,7 @@ pub fn build(b: *std.Build) void {
 
     const modules_to_test = [_]*std.Build.Module{
         comptime_safety, z_body_ring, z_socket, z_network_bridge, z_config, z_health, z_monitoring,
-        z_compression, z_proxy, z_tls, z_webtransport, z_quic,
+        z_compression,   z_proxy,     z_tls,    z_webtransport,   z_quic,
     };
 
     for (modules_to_test) |mod| {
