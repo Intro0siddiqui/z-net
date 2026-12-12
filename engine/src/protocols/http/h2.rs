@@ -546,7 +546,7 @@ impl<S: Read + Write> H2Session<S> {
                         .unwrap_or("OK");
 
                     if let Some(st) = self.active_streams.get_mut(&stream_id) {
-                        let is_no_body_response = st.is_head || status == 204 || status == 304;
+                        let is_no_body_response = st.is_head || status == 204 || status == 304 || end_stream;
                         let should_decompress = st.transparent_decompression
                             && !st.has_range_header
                             && status != 206
@@ -1629,5 +1629,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_h2_empty_200_end_stream_on_headers_preserves_encoding_and_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local h2 empty 200 server");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut codec = H2Codec::new();
+            let mut enc = HpackEncoder::new();
+            let mut buf = [0u8; 4096];
+
+            loop {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let events = codec.process(&buf[..n]).expect("server decode");
+                for ev in events {
+                    if let H2Event::Settings { ack: false, .. } = ev {
+                        conn.write_all(&H2Codec::create_settings()).unwrap();
+                        conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                        conn.flush().unwrap();
+                    } else if let H2Event::Headers { stream_id, .. } = ev {
+                        let resp_hdrs = vec![
+                            H2Header::new(":status", "200"),
+                            H2Header::new("content-encoding", "gzip"),
+                            H2Header::new("content-length", "0"),
+                        ];
+                        let block = enc.encode(&resp_hdrs);
+                        conn.write_all(&H2Codec::create_headers_frame(stream_id, &block, true))
+                            .unwrap();
+                        conn.flush().unwrap();
+                        let _ = conn.shutdown(Shutdown::Write);
+                        while conn.read(&mut buf).unwrap_or(0) > 0 {}
+                        return;
+                    }
+                }
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).expect("connect to local h2 server");
+        let opts = HttpRequestOptions::new("GET", &format!("http://{}/empty200", addr));
+        let mut got_status = 0;
+        let mut got_headers = Vec::new();
+        let mut got_body = Vec::new();
+        let mut got_complete = false;
+
+        let res = Http2Client::execute_streaming(
+            client_tcp,
+            &opts,
+            None,
+            |status, _reason, headers| {
+                got_status = status;
+                got_headers = headers.to_vec();
+            },
+            |chunk| got_body.extend_from_slice(chunk),
+            |comp| got_complete = comp,
+            || false,
+        );
+
+        server_thread.join().expect("server join");
+        assert!(res.is_ok(), "H2 empty 200 with END_STREAM on HEADERS failed: {:?}", res.err());
+        assert_eq!(got_status, 200);
+        assert!(got_body.is_empty());
+        assert!(got_complete);
+        assert!(
+            got_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"),
+            "H2 empty 200 must preserve content-encoding: gzip, got {:?}",
+            got_headers
+        );
+        assert!(
+            got_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-length") && v == "0"),
+            "H2 empty 200 must preserve content-length: 0, got {:?}",
+            got_headers
+        );
     }
 }

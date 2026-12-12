@@ -18,9 +18,11 @@ struct BrotliDecoderState {
 }
 
 struct ZstdDecoderState {
-    decoder: zstd::stream::write::Decoder<'static, Vec<u8>>,
+    decoder: zstd::stream::raw::Decoder<'static>,
+    output: Vec<u8>,
     pending_offset: usize,
     fed_any_bytes: bool,
+    finished_frame: bool,
 }
 
 fn drain_buffered_output(buf: &mut Vec<u8>, pending_offset: &mut usize, out_slice: &mut [u8]) -> usize {
@@ -120,11 +122,13 @@ pub extern "C" fn znet_brotli_decoder_free(handle: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn znet_zstd_decoder_new() -> *mut c_void {
-    match zstd::stream::write::Decoder::new(Vec::new()) {
+    match zstd::stream::raw::Decoder::new() {
         Ok(decoder) => Box::into_raw(Box::new(ZstdDecoderState {
             decoder,
+            output: Vec::new(),
             pending_offset: 0,
             fed_any_bytes: false,
+            finished_frame: false,
         })) as *mut c_void,
         Err(_) => std::ptr::null_mut(),
     }
@@ -139,7 +143,13 @@ pub extern "C" fn znet_zstd_decoder_feed(
     out_cap: usize,
     out_produced: *mut usize,
 ) -> c_int {
-    if handle.is_null() || (input.is_null() && input_len > 0) || out_buf.is_null() || out_produced.is_null() {
+    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+
+    if handle.is_null()
+        || (input.is_null() && input_len > 0)
+        || out_buf.is_null()
+        || out_produced.is_null()
+    {
         return -1;
     }
     unsafe {
@@ -153,16 +163,49 @@ pub extern "C" fn znet_zstd_decoder_feed(
 
         if !in_slice.is_empty() {
             state.fed_any_bytes = true;
-            if state.decoder.write_all(in_slice).is_err() {
-                return -2;
+            let mut src = InBuffer::around(in_slice);
+            let mut chunk_buf = [0u8; 32 * 1024];
+            while src.pos < src.src.len() {
+                if state.finished_frame {
+                    if state.decoder.reinit().is_err() {
+                        return -2;
+                    }
+                    state.finished_frame = false;
+                }
+                let mut dst = OutBuffer::around(&mut chunk_buf[..]);
+                let hint = match state.decoder.run(&mut src, &mut dst) {
+                    Ok(h) => h,
+                    Err(_) => return -2,
+                };
+                if !dst.as_slice().is_empty() {
+                    state.output.extend_from_slice(dst.as_slice());
+                }
+                if hint == 0 {
+                    state.finished_frame = true;
+                }
             }
-            if state.decoder.flush().is_err() {
-                return -3;
+            while !state.finished_frame {
+                let mut empty_src = InBuffer::around(&[]);
+                let mut dst = OutBuffer::around(&mut chunk_buf[..]);
+                let hint = match state.decoder.run(&mut empty_src, &mut dst) {
+                    Ok(h) => h,
+                    Err(_) => return -3,
+                };
+                if !dst.as_slice().is_empty() {
+                    state.output.extend_from_slice(dst.as_slice());
+                }
+                if hint == 0 {
+                    state.finished_frame = true;
+                    break;
+                }
+                if dst.as_slice().is_empty() {
+                    break;
+                }
             }
         }
 
         let produced = drain_buffered_output(
-            state.decoder.get_mut(),
+            &mut state.output,
             &mut state.pending_offset,
             out_slice,
         );
@@ -181,7 +224,7 @@ pub extern "C" fn znet_zstd_decoder_finish(handle: *mut c_void) -> c_int {
         if !state.fed_any_bytes {
             return 0;
         }
-        if state.decoder.flush().is_err() {
+        if !state.finished_frame {
             return -2;
         }
         0
@@ -627,5 +670,191 @@ mod tests {
 
         znet_zstd_decoder_free(handle);
         assert_eq!(output, original);
+    }
+
+    #[test]
+    fn test_ffi_null_input_zero_len_drain() {
+        use brotli::CompressorWriter;
+        let original = b"Null-input drain test payload across FFI boundary! ".repeat(20);
+
+        let mut br_compressed = Vec::new();
+        {
+            let mut writer = CompressorWriter::new(&mut br_compressed, 4096, 5, 22);
+            writer.write_all(&original).unwrap();
+        }
+        let br_handle = znet_brotli_decoder_new();
+        assert!(!br_handle.is_null());
+        let mut br_out = Vec::new();
+        let mut out_buf = [0u8; 64];
+        let mut produced: usize = 0;
+        assert_eq!(
+            znet_brotli_decoder_feed(
+                br_handle,
+                br_compressed.as_ptr(),
+                br_compressed.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            ),
+            0
+        );
+        br_out.extend_from_slice(&out_buf[..produced]);
+        while produced == out_buf.len() {
+            produced = 0;
+            assert_eq!(
+                znet_brotli_decoder_feed(
+                    br_handle,
+                    std::ptr::null(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut produced,
+                ),
+                0
+            );
+            br_out.extend_from_slice(&out_buf[..produced]);
+        }
+        assert_eq!(znet_brotli_decoder_finish(br_handle), 0);
+        loop {
+            produced = 0;
+            assert_eq!(
+                znet_brotli_decoder_feed(
+                    br_handle,
+                    std::ptr::null(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut produced,
+                ),
+                0
+            );
+            if produced == 0 {
+                break;
+            }
+            br_out.extend_from_slice(&out_buf[..produced]);
+        }
+        assert_eq!(
+            znet_brotli_decoder_feed(
+                br_handle,
+                std::ptr::null(),
+                1,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            ),
+            -1
+        );
+        znet_brotli_decoder_free(br_handle);
+        assert_eq!(br_out, original);
+
+        let zstd_compressed = zstd::encode_all(&original[..], 3).unwrap();
+        let zstd_handle = znet_zstd_decoder_new();
+        assert!(!zstd_handle.is_null());
+        let mut zstd_out = Vec::new();
+        produced = 0;
+        assert_eq!(
+            znet_zstd_decoder_feed(
+                zstd_handle,
+                zstd_compressed.as_ptr(),
+                zstd_compressed.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            ),
+            0
+        );
+        zstd_out.extend_from_slice(&out_buf[..produced]);
+        while produced == out_buf.len() {
+            produced = 0;
+            assert_eq!(
+                znet_zstd_decoder_feed(
+                    zstd_handle,
+                    std::ptr::null(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut produced,
+                ),
+                0
+            );
+            zstd_out.extend_from_slice(&out_buf[..produced]);
+        }
+        assert_eq!(znet_zstd_decoder_finish(zstd_handle), 0);
+        assert_eq!(
+            znet_zstd_decoder_feed(
+                zstd_handle,
+                std::ptr::null(),
+                1,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            ),
+            -1
+        );
+        znet_zstd_decoder_free(zstd_handle);
+        assert_eq!(zstd_out, original);
+    }
+
+    #[test]
+    fn test_ffi_zstd_decoder_finish_detects_truncated_and_accepts_complete() {
+        let original = b"Zstd truncation and frame-completion check payload! ".repeat(1000);
+        let compressed = zstd::encode_all(&original[..], 3).unwrap();
+        assert!(compressed.len() > 20);
+
+        // Truncated frame must return -2 on finish
+        let truncated = &compressed[..compressed.len() / 2];
+        let trunc_handle = znet_zstd_decoder_new();
+        assert!(!trunc_handle.is_null());
+        let mut out_buf = [0u8; 256];
+        let mut produced: usize = 0;
+        let rc = znet_zstd_decoder_feed(
+            trunc_handle,
+            truncated.as_ptr(),
+            truncated.len(),
+            out_buf.as_mut_ptr(),
+            out_buf.len(),
+            &mut produced,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(znet_zstd_decoder_finish(trunc_handle), -2);
+        znet_zstd_decoder_free(trunc_handle);
+
+        // Complete frame must return 0 on finish and decode identically
+        let ok_handle = znet_zstd_decoder_new();
+        assert!(!ok_handle.is_null());
+        let mut decoded = Vec::new();
+        for chunk in compressed.chunks(37) {
+            produced = 0;
+            assert_eq!(
+                znet_zstd_decoder_feed(
+                    ok_handle,
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut produced,
+                ),
+                0
+            );
+            decoded.extend_from_slice(&out_buf[..produced]);
+            while produced == out_buf.len() {
+                produced = 0;
+                assert_eq!(
+                    znet_zstd_decoder_feed(
+                        ok_handle,
+                        std::ptr::null(),
+                        0,
+                        out_buf.as_mut_ptr(),
+                        out_buf.len(),
+                        &mut produced,
+                    ),
+                    0
+                );
+                decoded.extend_from_slice(&out_buf[..produced]);
+            }
+        }
+        assert_eq!(znet_zstd_decoder_finish(ok_handle), 0);
+        znet_zstd_decoder_free(ok_handle);
+        assert_eq!(decoded, original);
     }
 }
