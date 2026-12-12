@@ -1,5 +1,5 @@
 //! z_websocket - WebSocket Protocol Implementation
-//! 
+//!
 //! Complete WebSocket protocol handler with connection pooling,
 //! message queuing, ping/pong maintenance, close handshake,
 //! extension support, and binary data handling.
@@ -44,26 +44,26 @@ pub const WebSocketCloseCode = enum(u16) {
 pub const WebSocketExtension = struct {
     name: []const u8,
     parameters: StringHashMap([]const u8),
-    
+
     pub fn init(allocator: Allocator, name: []const u8) WebSocketExtension {
         return WebSocketExtension{
             .name = name,
             .parameters = StringHashMap([]const u8).init(allocator),
         };
     }
-    
+
     pub fn deinit(self: *WebSocketExtension) void {
         self.parameters.deinit();
     }
-    
+
     pub fn addParameter(self: *WebSocketExtension, key: []const u8, value: []const u8) void {
         self.parameters.put(key, value) catch {};
     }
-    
+
     pub fn hasParameter(self: *WebSocketExtension, key: []const u8) bool {
         return self.parameters.contains(key);
     }
-    
+
     pub fn getParameter(self: *WebSocketExtension, key: []const u8) ?[]const u8 {
         return self.parameters.get(key);
     }
@@ -77,7 +77,7 @@ pub const WebSocketFrame = struct {
     payload_length: u64,
     masking_key: [4]u8,
     payload: []const u8,
-    
+
     pub fn init(allocator: Allocator, opcode: WebSocketFrameType, payload: []const u8) WebSocketFrame {
         _ = allocator;
         return WebSocketFrame{
@@ -89,59 +89,59 @@ pub const WebSocketFrame = struct {
             .payload = payload,
         };
     }
-    
+
     pub fn deinit(self: *WebSocketFrame) void {
         _ = self;
     }
-    
+
     pub fn setMasking(self: *WebSocketFrame, masked: bool, key: [4]u8) void {
         self.masked = masked;
         self.masking_key = key;
     }
-    
+
     pub fn encode(self: *WebSocketFrame, allocator: Allocator) ![]const u8 {
         var frame_data = ArrayList(u8).empty;
         errdefer frame_data.deinit(allocator);
-        
+
         // First byte: FIN + RSV + opcode
         var first_byte: u8 = 0;
         if (self.fin) first_byte |= 0x80;
         first_byte |= @as(u8, @intFromEnum(self.opcode));
         try frame_data.append(allocator, first_byte);
-        
+
         // Second byte: MASK + payload length
         var second_byte: u8 = 0;
         if (self.masked) second_byte |= 0x80;
-        
+
         if (self.payload_length < 126) {
             second_byte |= @as(u8, @truncate(self.payload_length));
             try frame_data.append(allocator, second_byte);
         } else if (self.payload_length < 65536) {
             second_byte |= 126;
             try frame_data.append(allocator, second_byte);
-            
+
             var len_bytes: [2]u8 = undefined;
             std.mem.writeInt(u16, &len_bytes, @as(u16, @truncate(self.payload_length)), .big);
             try frame_data.appendSlice(allocator, &len_bytes);
         } else {
             second_byte |= 127;
             try frame_data.append(allocator, second_byte);
-            
+
             var len_bytes: [8]u8 = undefined;
             std.mem.writeInt(u64, &len_bytes, self.payload_length, .big);
             try frame_data.appendSlice(allocator, &len_bytes);
         }
-        
+
         // Masking key (if masked)
         if (self.masked) {
             try frame_data.appendSlice(allocator, &self.masking_key);
         }
-        
+
         // Payload
         if (self.masked) {
             const masked_payload = try allocator.alloc(u8, self.payload.len);
             defer allocator.free(masked_payload);
-            
+
             for (self.payload, 0..) |byte, i| {
                 masked_payload[i] = byte ^ self.masking_key[i % 4];
             }
@@ -149,24 +149,24 @@ pub const WebSocketFrame = struct {
         } else {
             try frame_data.appendSlice(allocator, self.payload);
         }
-        
+
         return frame_data.toOwnedSlice(allocator);
     }
-    
+
     pub fn decode(self: *WebSocketFrame, data: []const u8, allocator: Allocator) !usize {
         if (data.len < 2) return error.InsufficientData;
-        
+
         // Parse first byte
         const first_byte = data[0];
         self.fin = (first_byte & 0x80) != 0;
         const opcode_value: u4 = @truncate(first_byte & 0x0F);
         self.opcode = @enumFromInt(opcode_value);
-        
+
         // Parse second byte
         const second_byte = data[1];
         self.masked = (second_byte & 0x80) != 0;
         const payload_len_field = second_byte & 0x7F;
-        
+
         // Parse payload length
         var offset: usize = 2;
         if (payload_len_field < 126) {
@@ -180,19 +180,19 @@ pub const WebSocketFrame = struct {
             self.payload_length = std.mem.readInt(u64, data[2..10], .big);
             offset = 10;
         }
-        
+
         // Parse masking key (if present)
         if (self.masked) {
             if (data.len < offset + 4) return error.InsufficientData;
             @memcpy(&self.masking_key, data[offset .. offset + 4]);
             offset += 4;
         }
-        
+
         // Parse payload
         if (data.len < offset + self.payload_length) return error.InsufficientData;
         const payload_start = offset;
         const payload_end = payload_start + self.payload_length;
-        
+
         if (self.masked) {
             // Unmask payload
             const unmasked_payload = try allocator.alloc(u8, self.payload_length);
@@ -203,15 +203,15 @@ pub const WebSocketFrame = struct {
         } else {
             self.payload = data[payload_start..payload_end];
         }
-        
+
         return payload_end;
     }
-    
+
     pub fn isControlFrame(self: *WebSocketFrame) bool {
         const opcode = @intFromEnum(self.opcode);
         return opcode >= 0x8; // Control frames have opcodes 8-15
     }
-    
+
     pub fn isDataFrame(self: *WebSocketFrame) bool {
         const opcode = @intFromEnum(self.opcode);
         return opcode == 0x1 or opcode == 0x2; // Text or binary frames
@@ -225,7 +225,7 @@ pub const WebSocketMessage = struct {
     complete_data: ArrayList(u8),
     is_complete: bool,
     frame_count: u32,
-    
+
     pub fn init(allocator: Allocator, message_type: WebSocketFrameType) WebSocketMessage {
         return WebSocketMessage{
             .allocator = allocator,
@@ -235,14 +235,14 @@ pub const WebSocketMessage = struct {
             .frame_count = 0,
         };
     }
-    
+
     pub fn deinit(self: *WebSocketMessage) void {
         self.complete_data.deinit(self.allocator);
     }
-    
+
     pub fn appendFrame(self: *WebSocketMessage, frame: *WebSocketFrame) !void {
         self.frame_count += 1;
-        
+
         // For continuation frames, append to existing data
         if (frame.opcode == .CONTINUATION or (!frame.fin and self.frame_count > 1)) {
             self.complete_data.appendSlice(self.allocator, frame.payload) catch {};
@@ -250,17 +250,17 @@ pub const WebSocketMessage = struct {
             // First frame
             self.complete_data.appendSlice(self.allocator, frame.payload) catch {};
         }
-        
+
         // Check if this is the final frame
         if (frame.fin) {
             self.is_complete = true;
         }
     }
-    
+
     pub fn getData(self: *WebSocketMessage) []const u8 {
         return self.complete_data.items;
     }
-    
+
     pub fn clear(self: *WebSocketMessage) void {
         self.complete_data.clearRetainingCapacity();
         self.is_complete = false;
@@ -282,7 +282,7 @@ pub const WebSocketNegotiation = struct {
     client_extensions: ArrayList(WebSocketExtension),
     server_extensions: ArrayList(WebSocketExtension),
     negotiated_extensions: ArrayList(WebSocketExtension),
-    
+
     pub fn init(allocator: Allocator) WebSocketNegotiation {
         return WebSocketNegotiation{
             .allocator = allocator,
@@ -291,39 +291,39 @@ pub const WebSocketNegotiation = struct {
             .negotiated_extensions = .empty,
         };
     }
-    
+
     pub fn deinit(self: *WebSocketNegotiation) void {
         for (self.client_extensions.items) |*ext| ext.deinit();
         self.client_extensions.deinit(self.allocator);
-        
+
         for (self.server_extensions.items) |*ext| ext.deinit();
         self.server_extensions.deinit(self.allocator);
-        
+
         for (self.negotiated_extensions.items) |*ext| ext.deinit();
         self.negotiated_extensions.deinit(self.allocator);
     }
-    
+
     pub fn addClientExtension(self: *WebSocketNegotiation, extension: WebSocketExtension) void {
         self.client_extensions.append(self.allocator, extension) catch {};
     }
-    
+
     pub fn addServerExtension(self: *WebSocketNegotiation, extension: WebSocketExtension) void {
         self.server_extensions.append(self.allocator, extension) catch {};
     }
-    
+
     pub fn negotiate(self: *WebSocketNegotiation) !void {
         // Simple negotiation: match by name
         for (self.client_extensions.items) |client_ext| {
             for (self.server_extensions.items) |server_ext| {
                 if (std.mem.eql(u8, client_ext.name, server_ext.name)) {
                     var negotiated = WebSocketExtension.init(self.allocator, client_ext.name);
-                    
+
                     // Match parameters
                     var client_iter = client_ext.parameters.keyIterator();
                     while (client_iter.next()) |param_key| {
                         const client_value = client_ext.parameters.get(param_key.*).?;
                         const server_value = server_ext.parameters.get(param_key.*);
-                        
+
                         if (server_value) |sv| {
                             if (std.mem.eql(u8, client_value, sv)) {
                                 negotiated.addParameter(param_key.*, client_value);
@@ -333,14 +333,14 @@ pub const WebSocketNegotiation = struct {
                             negotiated.addParameter(param_key.*, client_value);
                         }
                     }
-                    
+
                     self.negotiated_extensions.append(self.allocator, negotiated) catch {};
                     break;
                 }
             }
         }
     }
-    
+
     pub fn hasExtension(self: *WebSocketNegotiation, extension_name: []const u8) bool {
         for (self.negotiated_extensions.items) |ext| {
             if (std.mem.eql(u8, ext.name, extension_name)) {
@@ -368,7 +368,7 @@ pub const WebSocketConnection = struct {
     binary_mode: bool,
     max_message_size: u64,
     compression_enabled: bool,
-    
+
     pub fn init(allocator: Allocator, connection_id: u64, url: []const u8) WebSocketConnection {
         return WebSocketConnection{
             .allocator = allocator,
@@ -388,43 +388,43 @@ pub const WebSocketConnection = struct {
             .compression_enabled = false,
         };
     }
-    
+
     pub fn deinit(self: *WebSocketConnection) void {
         self.protocols.deinit(self.allocator);
         self.extensions.deinit();
-        
+
         if (self.current_message) |*msg| {
             msg.deinit();
         }
-        
+
         for (self.message_queue.items) |*msg| {
             msg.deinit();
         }
         self.message_queue.deinit(self.allocator);
-        
+
         self.ping_queue.deinit(self.allocator);
     }
-    
+
     pub fn addProtocol(self: *WebSocketConnection, protocol: []const u8) void {
         self.protocols.append(self.allocator, protocol) catch {};
     }
-    
+
     pub fn setBinaryMode(self: *WebSocketConnection, binary: bool) void {
         self.binary_mode = binary;
     }
-    
+
     pub fn setMaxMessageSize(self: *WebSocketConnection, max_size: u64) void {
         self.max_message_size = max_size;
     }
-    
+
     pub fn enableCompression(self: *WebSocketConnection, enabled: bool) void {
         self.compression_enabled = enabled;
     }
-    
+
     pub fn updateActivity(self: *WebSocketConnection) void {
         self.last_activity_timestamp = getCurrentTimestamp();
     }
-    
+
     pub fn isActive(self: *const WebSocketConnection, timeout_seconds: u64) bool {
         return (getCurrentTimestamp() - self.last_activity_timestamp) < (timeout_seconds * 1000);
     }
@@ -447,7 +447,7 @@ pub const WebSocketConnection = struct {
         }
         self.updateActivity();
     }
-    
+
     fn fillRandomBytes(buf: []u8) void {
         const rc = std.posix.system.getrandom(buf.ptr, buf.len, 0);
         if (rc == buf.len) return;
@@ -460,107 +460,107 @@ pub const WebSocketConnection = struct {
 
     pub fn sendText(self: *WebSocketConnection, text: []const u8, allocator: Allocator) !void {
         if (self.state != .OPEN) return error.ConnectionNotOpen;
-        
+
         var frame = WebSocketFrame.init(allocator, .TEXT, text);
         defer frame.deinit();
-        
+
         // Set masking for client-to-server frames
         var masking_key: [4]u8 = undefined;
         fillRandomBytes(&masking_key);
         frame.setMasking(true, masking_key);
-        
+
         const frame_data = try frame.encode(allocator);
         defer allocator.free(frame_data);
 
         try self.sendRaw(frame_data);
     }
-    
+
     pub fn sendBinary(self: *WebSocketConnection, binary_data: []const u8, allocator: Allocator) !void {
         if (self.state != .OPEN) return error.ConnectionNotOpen;
-        
+
         var frame = WebSocketFrame.init(allocator, .BINARY, binary_data);
         defer frame.deinit();
-        
+
         // Set masking for client-to-server frames
         var masking_key: [4]u8 = undefined;
         fillRandomBytes(&masking_key);
         frame.setMasking(true, masking_key);
-        
+
         const frame_data = try frame.encode(allocator);
         defer allocator.free(frame_data);
 
         try self.sendRaw(frame_data);
     }
-    
+
     pub fn sendPing(self: *WebSocketConnection, allocator: Allocator) !void {
         if (self.state != .OPEN) return error.ConnectionNotOpen;
-        
+
         const ping_data = std.fmt.allocPrint(allocator, "ping-{}", .{self.connection_id}) catch "";
         defer allocator.free(ping_data);
-        
+
         var frame = WebSocketFrame.init(allocator, .PING, ping_data);
         defer frame.deinit();
-        
+
         var masking_key: [4]u8 = undefined;
         fillRandomBytes(&masking_key);
         frame.setMasking(true, masking_key);
-        
+
         const frame_data = try frame.encode(allocator);
         defer allocator.free(frame_data);
 
         try self.sendRaw(frame_data);
-        
+
         // Track ping for pong response
         self.ping_queue.append(self.allocator, getCurrentTimestamp()) catch {};
     }
-    
+
     pub fn sendPong(self: *WebSocketConnection, ping_data: []const u8, allocator: Allocator) !void {
         if (self.state != .OPEN) return error.ConnectionNotOpen;
-        
+
         var frame = WebSocketFrame.init(allocator, .PONG, ping_data);
         defer frame.deinit();
-        
+
         var masking_key: [4]u8 = undefined;
         fillRandomBytes(&masking_key);
         frame.setMasking(true, masking_key);
-        
+
         const frame_data = try frame.encode(allocator);
         defer allocator.free(frame_data);
 
         try self.sendRaw(frame_data);
     }
-    
+
     pub fn sendClose(self: *WebSocketConnection, code: WebSocketCloseCode, reason: []const u8, allocator: Allocator) !void {
         const payload = try allocator.alloc(u8, 2 + reason.len);
         defer allocator.free(payload);
         std.mem.writeInt(u16, payload[0..2], @intFromEnum(code), .big);
         @memcpy(payload[2..], reason);
-        
+
         var frame = WebSocketFrame.init(allocator, .CLOSE, payload);
         defer frame.deinit();
-        
+
         var masking_key: [4]u8 = undefined;
         fillRandomBytes(&masking_key);
         frame.setMasking(true, masking_key);
-        
+
         const frame_data = try frame.encode(allocator);
         defer allocator.free(frame_data);
 
         if (self.socket_fd >= 0) {
             _ = self.sendRaw(frame_data) catch {};
         }
-        
+
         self.state = .CLOSING;
     }
-    
+
     pub fn processFrame(self: *WebSocketConnection, frame_data: []const u8, allocator: Allocator) !void {
         var frame = WebSocketFrame.init(allocator, .TEXT, "");
         defer frame.deinit();
-        
+
         const bytes_consumed = try frame.decode(frame_data, allocator);
-        
+
         self.updateActivity();
-        
+
         switch (frame.opcode) {
             .TEXT, .BINARY => {
                 // Handle data frames
@@ -586,76 +586,76 @@ pub const WebSocketConnection = struct {
                 return error.InvalidOpcode;
             },
         }
-        
+
         _ = bytes_consumed; // Would be used to track buffer consumption
     }
-    
+
     fn processDataFrame(self: *WebSocketConnection, frame: *WebSocketFrame, allocator: Allocator) !void {
         if (frame.payload.len > self.max_message_size) {
             return error.MessageTooLarge;
         }
-        
+
         // Start new message
         if (self.current_message == null) {
             self.current_message = WebSocketMessage.init(allocator, frame.opcode);
         }
-        
+
         try self.current_message.?.appendFrame(frame);
-        
+
         if (self.current_message.?.is_complete) {
             // Message complete, add to queue
             self.message_queue.append(self.allocator, self.current_message.?) catch {};
             self.current_message = null;
         }
     }
-    
+
     fn processContinuationFrame(self: *WebSocketConnection, frame: *WebSocketFrame, allocator: Allocator) !void {
         _ = allocator;
         if (self.current_message == null) {
             return error.UnexpectedContinuation;
         }
-        
+
         try self.current_message.?.appendFrame(frame);
-        
+
         if (self.current_message.?.is_complete) {
             self.message_queue.append(self.allocator, self.current_message.?) catch {};
             self.current_message = null;
         }
     }
-    
+
     fn processPingFrame(self: *WebSocketConnection, frame: *WebSocketFrame, allocator: Allocator) !void {
         // Send corresponding pong
         try self.sendPong(frame.payload, allocator);
     }
-    
+
     fn processPongFrame(self: *WebSocketConnection, frame: *WebSocketFrame, allocator: Allocator) !void {
         _ = frame;
         _ = allocator;
-        
+
         // Remove corresponding ping from queue
         if (self.ping_queue.items.len > 0) {
             _ = self.ping_queue.orderedRemove(0);
         }
     }
-    
+
     fn processCloseFrame(self: *WebSocketConnection, frame: *WebSocketFrame, allocator: Allocator) !void {
         _ = frame;
         _ = allocator;
-        
+
         self.state = .CLOSING;
     }
-    
+
     pub fn getNextMessage(self: *WebSocketConnection) ?WebSocketMessage {
         if (self.message_queue.items.len == 0) return null;
-        
+
         const message = self.message_queue.orderedRemove(0);
         return message;
     }
-    
+
     pub fn getQueuedMessageCount(self: *WebSocketConnection) usize {
         return self.message_queue.items.len;
     }
-    
+
     pub fn hasPendingPings(self: *WebSocketConnection) bool {
         return self.ping_queue.items.len > 0;
     }
@@ -669,7 +669,7 @@ pub const WebSocketPool = struct {
     next_connection_id: u64,
     max_connections_per_origin: usize,
     connection_timeout_seconds: u64,
-    
+
     pub fn init(allocator: Allocator, max_per_origin: usize) WebSocketPool {
         return WebSocketPool{
             .allocator = allocator,
@@ -680,7 +680,7 @@ pub const WebSocketPool = struct {
             .connection_timeout_seconds = 300, // 5 minutes
         };
     }
-    
+
     pub fn deinit(self: *WebSocketPool) void {
         var conn_iter = self.connections.valueIterator();
         while (conn_iter.next()) |connection| {
@@ -689,7 +689,7 @@ pub const WebSocketPool = struct {
         self.connections.deinit();
         self.url_to_connection.deinit();
     }
-    
+
     pub fn createConnection(self: *WebSocketPool, url: []const u8, protocols: ?ArrayList([]const u8)) !*WebSocketConnection {
         // Check if connection already exists for this URL
         if (self.url_to_connection.get(url)) |existing_id| {
@@ -699,31 +699,31 @@ pub const WebSocketPool = struct {
                 }
             }
         }
-        
+
         const connection_id = self.next_connection_id;
         self.next_connection_id += 1;
-        
+
         var connection = WebSocketConnection.init(self.allocator, connection_id, url);
-        
+
         if (protocols) |protocols_list| {
             for (protocols_list.items) |protocol| {
                 connection.addProtocol(protocol);
             }
         }
-        
+
         try self.connections.put(connection_id, connection);
         try self.url_to_connection.put(url, connection_id);
-        
+
         return self.connections.getPtr(connection_id).?;
     }
-    
+
     pub fn getConnection(self: *WebSocketPool, url: []const u8) ?*WebSocketConnection {
         if (self.url_to_connection.get(url)) |connection_id| {
             return self.connections.getPtr(connection_id);
         }
         return null;
     }
-    
+
     pub fn removeConnection(self: *WebSocketPool, connection_id: u64) void {
         if (self.connections.getPtr(connection_id)) |connection| {
             _ = self.url_to_connection.remove(connection.url);
@@ -731,18 +731,18 @@ pub const WebSocketPool = struct {
         }
         _ = self.connections.remove(connection_id);
     }
-    
+
     pub fn closeConnection(self: *WebSocketPool, connection_id: u64, code: WebSocketCloseCode, reason: []const u8, allocator: Allocator) !void {
         if (self.connections.getPtr(connection_id)) |connection| {
             try connection.sendClose(code, reason, allocator);
             connection.state = .CLOSING;
         }
     }
-    
+
     pub fn cleanupInactive(self: *WebSocketPool) void {
         var to_remove = ArrayList(u64).empty;
         defer to_remove.deinit(self.allocator);
-        
+
         var conn_iter = self.connections.keyIterator();
         while (conn_iter.next()) |connection_id| {
             if (self.connections.get(connection_id.*)) |connection| {
@@ -751,16 +751,16 @@ pub const WebSocketPool = struct {
                 }
             }
         }
-        
+
         for (to_remove.items) |conn_id| {
             self.removeConnection(conn_id);
         }
     }
-    
+
     pub fn getConnectionCount(self: *WebSocketPool) usize {
         return self.connections.count();
     }
-    
+
     pub fn getActiveConnectionCount(self: *WebSocketPool) usize {
         var active_count: usize = 0;
         var conn_iter = self.connections.valueIterator();
@@ -831,24 +831,24 @@ pub const WebSocketProtocol = struct {
 
 test "websocket frame encoding and decoding" {
     const allocator = std.testing.allocator;
-    
+
     // Test text frame encoding/decoding
     const test_text = "Hello, WebSocket!";
     var frame = WebSocketFrame.init(allocator, .TEXT, test_text);
     defer frame.deinit();
-    
+
     frame.fin = true;
     frame.masked = false;
-    
+
     const encoded = try frame.encode(allocator);
     defer allocator.free(encoded);
-    
+
     try std.testing.expect(encoded.len > 0);
-    
+
     // Test decoding
     var decoded_frame = WebSocketFrame.init(allocator, .TEXT, "");
     const bytes_consumed = try decoded_frame.decode(encoded, allocator);
-    
+
     try std.testing.expect(decoded_frame.fin);
     try std.testing.expectEqual(WebSocketFrameType.TEXT, decoded_frame.opcode);
     try std.testing.expectEqual(test_text.len, decoded_frame.payload_length);
@@ -858,15 +858,15 @@ test "websocket frame encoding and decoding" {
 
 test "websocket frame types" {
     const allocator = std.testing.allocator;
-    
+
     var text_frame = WebSocketFrame.init(allocator, .TEXT, "text");
     try std.testing.expect(text_frame.isDataFrame());
     try std.testing.expect(!text_frame.isControlFrame());
-    
+
     var close_frame = WebSocketFrame.init(allocator, .CLOSE, "close");
     try std.testing.expect(!close_frame.isDataFrame());
     try std.testing.expect(close_frame.isControlFrame());
-    
+
     var ping_frame = WebSocketFrame.init(allocator, .PING, "ping");
     try std.testing.expect(!ping_frame.isDataFrame());
     try std.testing.expect(ping_frame.isControlFrame());
@@ -876,26 +876,26 @@ test "websocket connection lifecycle" {
     const allocator = std.testing.allocator;
     var connection = WebSocketConnection.init(allocator, 1, "wss://echo.websocket.org");
     defer connection.deinit();
-    
+
     try std.testing.expectEqual(WebSocketState.CONNECTING, connection.state);
     try std.testing.expectEqual(@as(u64, 1), connection.connection_id);
     try std.testing.expect(!connection.binary_mode);
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), connection.max_message_size);
-    
+
     // Add protocols
     connection.addProtocol("chat");
     connection.addProtocol("superchat");
     try std.testing.expectEqual(@as(usize, 2), connection.protocols.items.len);
-    
+
     // Set binary mode
     connection.setBinaryMode(true);
     try std.testing.expect(connection.binary_mode);
-    
+
     // Update activity
     const initial_activity = connection.last_activity_timestamp;
     connection.updateActivity();
     try std.testing.expect(connection.last_activity_timestamp >= initial_activity);
-    
+
     // Test isActive
     try std.testing.expect(connection.isActive(300)); // Should be active
 }
@@ -904,16 +904,16 @@ test "websocket message handling" {
     const allocator = std.testing.allocator;
     var message = WebSocketMessage.init(allocator, .TEXT);
     defer message.deinit();
-    
+
     try std.testing.expect(!message.is_complete);
     try std.testing.expectEqual(@as(u32, 0), message.frame_count);
-    
+
     // Simulate frames (simplified - would need actual frame objects)
     // For testing, we'll just check the structure
     message.complete_data.appendSlice(allocator, "Hello ") catch {};
     message.frame_count = 1;
     message.is_complete = true;
-    
+
     try std.testing.expect(message.is_complete);
     try std.testing.expectEqual(@as(u32, 1), message.frame_count);
     try std.testing.expect(std.mem.eql(u8, "Hello ", message.getData()));
@@ -923,27 +923,27 @@ test "websocket pool operations" {
     const allocator = std.testing.allocator;
     var pool = WebSocketPool.init(allocator, 5);
     defer pool.deinit();
-    
+
     try std.testing.expectEqual(@as(usize, 0), pool.getConnectionCount());
     try std.testing.expectEqual(@as(usize, 0), pool.getActiveConnectionCount());
-    
+
     // Create connection
     var protocols = ArrayList([]const u8).empty;
     defer protocols.deinit(allocator);
     protocols.append(allocator, "chat") catch {};
-    
+
     const connection = try pool.createConnection("wss://echo.websocket.org", protocols);
     try std.testing.expectEqual(@as(usize, 1), pool.getConnectionCount());
-    
+
     // Get same connection
     const same_connection = pool.getConnection("wss://echo.websocket.org");
     try std.testing.expect(same_connection != null);
     try std.testing.expectEqual(connection.connection_id, same_connection.?.connection_id);
-    
+
     // Remove connection
     pool.removeConnection(connection.connection_id);
     try std.testing.expectEqual(@as(usize, 0), pool.getConnectionCount());
-    
+
     // Cleanup inactive connections (none to remove)
     pool.cleanupInactive();
     try std.testing.expectEqual(@as(usize, 0), pool.getConnectionCount());

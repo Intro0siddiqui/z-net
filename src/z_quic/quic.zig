@@ -2,7 +2,6 @@
 /// High-performance QUIC protocol stack with 0-RTT, connection migration,
 /// stream multiplexing, loss recovery, and congestion control.
 /// Integrates with the z-net networking stack for browser-grade performance.
-
 const std = @import("std");
 const socket = @import("z_socket");
 const tls = @import("z_tls");
@@ -127,7 +126,7 @@ pub const Stream = struct {
         };
         return stream;
     }
-    
+
     pub fn write(self: *Stream, data: []const u8) !usize {
         if (self.is_reset or self.is_finished_sending) return error.StreamClosed;
 
@@ -140,23 +139,23 @@ pub const Stream = struct {
 
         return write_len;
     }
-    
+
     pub fn read(self: *Stream, buf: []u8) !usize {
         if (self.is_reset or self.is_finished_receiving) return 0;
-        
+
         const available_data = self.data.items.len - self.recv_offset;
         const read_len = @min(buf.len, available_data);
         if (read_len == 0) return 0;
-        
-        @memcpy(buf[0..read_len], self.data.items[self.recv_offset..self.recv_offset + read_len]);
+
+        @memcpy(buf[0..read_len], self.data.items[self.recv_offset .. self.recv_offset + read_len]);
         self.recv_offset += read_len;
-        
+
         // Clean up if we've consumed all data
         if (self.recv_offset == self.data.items.len) {
             self.data.clearRetainingCapacity();
             self.recv_offset = 0;
         }
-        
+
         return read_len;
     }
 
@@ -170,17 +169,17 @@ pub const Stream = struct {
 pub const Frame = struct {
     frame_type: u8,
     data: []u8,
-    
+
     pub fn parse(allocator: std.mem.Allocator, data: []const u8) !Frame {
         if (data.len == 0) return error.InvalidFrame;
-        
+
         const frame_type = data[0];
         return Frame{
             .frame_type = frame_type,
             .data = try allocator.dupe(u8, data),
         };
     }
-    
+
     pub fn serialize(self: Frame) ![]u8 {
         var result: std.ArrayList(u8) = .empty;
         try result.append(std.heap.c_allocator, self.frame_type);
@@ -199,7 +198,7 @@ pub const CongestionControl = struct {
     w_max: u64,
     t0: std.time.Instant,
     current_cubic_w: f64,
-    
+
     pub fn init() CongestionControl {
         return CongestionControl{
             .window = INITIAL_PACKET_SIZE * 10, // Initial window: 10 MTUs
@@ -212,25 +211,25 @@ pub const CongestionControl = struct {
             .current_cubic_w = INITIAL_PACKET_SIZE * 10,
         };
     }
-    
+
     pub fn onAck(self: *CongestionControl, acked_bytes: u64, rtt: Duration) void {
         _ = rtt;
         // Cubic algorithm
         const t = @as(f64, @as(u64, @intCast(self.t0.readSince()))) / @as(f64, @floatFromInt(std.time.ns_per_s));
         const w_cubic = self.cubic_c * (t - self.cubic_w / self.cubic_beta).powf(3.0) + self.current_cubic_w;
-        
+
         if (w_cubic < self.w_max) {
             self.current_cubic_w = self.cubic_w + self.cubic_beta * (self.w_max - self.cubic_w);
         } else {
             self.current_cubic_w = w_cubic;
         }
-        
+
         // TCP-friendly window update
         const increment = @max(1, (self.current_cubic_w * self.cubic_c * t * t * t) / @as(f64, @floatFromInt(std.time.ns_per_s)));
         self.window = @as(u64, @min(self.current_cubic_w + increment, self.current_cubic_w + acked_bytes));
         self.w_max = @min(self.window, self.w_max);
     }
-    
+
     pub fn onLoss(self: *CongestionControl) void {
         // Decrease window on loss
         self.window = @as(u64, @as(f64, @floatFromInt(self.window)) * self.cubic_beta);
@@ -238,7 +237,7 @@ pub const CongestionControl = struct {
             self.window = self.minimum_window;
         }
     }
-    
+
     pub fn canSend(self: CongestionControl, bytes: u64) bool {
         return bytes <= self.window;
     }
@@ -256,7 +255,7 @@ pub const LossRecovery = struct {
     rttvar: Duration,
     time_threshold: f64,
     packet_threshold: u64,
-    
+
     pub fn init(allocator: std.mem.Allocator) LossRecovery {
         return LossRecovery{
             .allocator = allocator,
@@ -276,7 +275,7 @@ pub const LossRecovery = struct {
         self.acked_packets.deinit(self.allocator);
         self.lost_packets.deinit(self.allocator);
     }
-    
+
     pub fn onAck(self: *LossRecovery, packet_num: u64, ack_delay: Duration) void {
         self.highest_acked = @max(self.highest_acked, packet_num);
 
@@ -298,11 +297,11 @@ pub const LossRecovery = struct {
         }
         self.rtt_sample_count += 1;
     }
-    
+
     pub fn onLoss(self: *LossRecovery, packet_num: u64) !void {
         try self.lost_packets.append(self.allocator, packet_num);
     }
-    
+
     pub fn getRTO(self: LossRecovery) Duration {
         // RFC 6298 RTO calculation
         const srtt_ns = self.smoothed_rtt.asNanoseconds();
@@ -312,7 +311,7 @@ pub const LossRecovery = struct {
         if (rto_ns > std.time.ns_per_min * 60) {
             rto_ns = std.time.ns_per_min * 60; // Cap at 60s
         }
-        
+
         return Duration.fromNanoseconds(rto_ns);
     }
 };
@@ -358,7 +357,7 @@ pub const Connection = struct {
 
     allocator: std.mem.Allocator,
     socket: *socket.Socket,
-    
+
     pub fn init(
         allocator: std.mem.Allocator,
         conn_id: [CONNECTION_ID_LENGTH]u8,
@@ -396,20 +395,20 @@ pub const Connection = struct {
 
         return connection;
     }
-    
+
     pub fn processHandshake(self: *Connection) !void {
         // Implement QUIC handshake (similar to TLS 1.3 but with 0-RTT support)
         // This is a simplified implementation
-        
+
         switch (self.state) {
             ConnectionState.HandshakeInProgress => {
                 // Perform TLS 1.3 handshake over QUIC
                 // Send Initial packet with TLS ClientHello
-                
+
                 // For now, mark handshake as complete for demonstration
                 self.state = ConnectionState.HandshakeComplete;
                 self.handshake_complete_time = std.time.Instant.now();
-                
+
                 // Generate handshake secrets
                 // In real implementation, derive from TLS handshake
                 for (0..32) |i| {
@@ -423,27 +422,27 @@ pub const Connection = struct {
             else => {},
         }
     }
-    
+
     pub fn createStream(self: *Connection, stream_type: StreamType) !*Stream {
         const stream_id = self.next_stream_id;
         self.next_stream_id += 4; // Increment by 4 for next stream
-        
+
         const stream = try Stream.init(stream_id, stream_type, self.allocator);
         try self.streams.put(stream_id, stream);
-        
+
         return stream;
     }
-    
+
     pub fn write(self: *Connection, stream_id: u64, data: []const u8) !usize {
         const stream = self.streams.get(stream_id) orelse return error.StreamNotFound;
         return stream.write(data);
     }
-    
+
     pub fn read(self: *Connection, stream_id: u64, buf: []u8) !usize {
         const stream = self.streams.get(stream_id) orelse return error.StreamNotFound;
         return stream.read(buf);
     }
-    
+
     pub fn close(self: *Connection) void {
         self.state = ConnectionState.ConnectionClosing;
 
@@ -454,7 +453,7 @@ pub const Connection = struct {
             stream.is_finished_receiving = true;
         }
     }
-    
+
     pub fn destroy(self: *Connection) void {
         self.loss_recovery.deinit();
         var it = self.streams.valueIterator();
@@ -587,52 +586,52 @@ pub const PacketParser = struct {
         frames: []Frame,
     } {
         var offset: usize = 0;
-        
+
         if (data.len < 1) return error.PacketTooShort;
-        
+
         // Header flags (simplified)
         const flags = data[0];
         offset += 1;
-        
+
         const packet_type = flags & 0xF0;
         const long_header = (flags & 0x80) != 0;
-        
+
         var version: u32 = 0;
         var conn_id: [CONNECTION_ID_LENGTH]u8 = undefined;
-        
+
         if (long_header) {
             if (data.len < 7) return error.PacketTooShort;
-            
-            version = @import("std").mem.readInt(u32, data[offset..offset + 4], .big);
+
+            version = @import("std").mem.readInt(u32, data[offset .. offset + 4], .big);
             offset += 4;
-            
+
             // Connection ID length
             const conn_id_len = data[offset];
             offset += 1;
-            
+
             if (data.len < offset + conn_id_len) return error.PacketTooShort;
-            @memcpy(conn_id[0..conn_id_len], data[offset..offset + conn_id_len]);
+            @memcpy(conn_id[0..conn_id_len], data[offset .. offset + conn_id_len]);
             offset += conn_id_len;
         }
-        
+
         // Packet number (simplified - assuming 4 bytes)
         if (data.len < offset + 4) return error.PacketTooShort;
-        const packet_number = @import("std").mem.readInt(u64, data[offset..offset + 4], .little);
+        const packet_number = @import("std").mem.readInt(u64, data[offset .. offset + 4], .little);
         offset += 4;
-        
+
         // Parse frames (simplified)
         var frames: std.ArrayList(Frame) = .empty;
-        
+
         while (offset < data.len) {
             if (data[offset] == FRAME_TYPE_PADDING) {
                 offset += 1;
                 continue;
             }
-            
+
             // Find frame end (simplified)
             const frame_type = data[offset];
             var frame_end = offset + 1;
-            
+
             // Simple frame length parsing (in real implementation, this would be more complex)
             switch (frame_type) {
                 FRAME_TYPE_PING => frame_end = offset + 1,
@@ -640,13 +639,13 @@ pub const PacketParser = struct {
                 FRAME_TYPE_STREAM_BASE => frame_end = offset + 10, // Simplified
                 else => frame_end = offset + 1, // Minimal support
             }
-            
+
             if (frame_end > data.len) break;
-            
+
             try frames.append(try Frame.parse(std.heap.c_allocator, data[offset..frame_end]));
             offset = frame_end;
         }
-        
+
         return .{
             .packet_type = packet_type,
             .packet_number = packet_number,
@@ -662,7 +661,7 @@ pub const Manager = struct {
     connections: std.HashMap([CONNECTION_ID_LENGTH]u8, *Connection, ConnectionIdHash),
     allocator: std.mem.Allocator,
     socket: *socket.Manager,
-    
+
     pub fn init(allocator: std.mem.Allocator, sock: *socket.Manager) !Manager {
         return Manager{
             .connections = std.HashMap([CONNECTION_ID_LENGTH]u8, *Connection, ConnectionIdHash).init(allocator),
@@ -670,27 +669,27 @@ pub const Manager = struct {
             .socket = sock,
         };
     }
-    
+
     pub fn connect(self: *Manager, host: []const u8, port: u16) !*Connection {
         // Generate connection ID
         var conn_id: [CONNECTION_ID_LENGTH]u8 = undefined;
         crypto.randomBytes(&conn_id);
-        
+
         // Resolve address and create socket connection
         const addr = try std.net.Address.resolveIp(host, port);
         const socket_conn = try self.socket.connect(addr);
-        
+
         // Create QUIC connection
         const connection = try Connection.init(self.allocator, conn_id, addr, try socket_conn.getLocalAddress());
         connection.socket = socket_conn;
-        
+
         // Start handshake
         try connection.processHandshake();
-        
+
         try self.connections.put(conn_id, connection);
         return connection;
     }
-    
+
     pub fn handlePacket(self: *Manager, data: []const u8, addr: std.net.Address) !void {
         _ = addr;
         // Parse incoming packet
