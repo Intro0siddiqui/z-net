@@ -562,9 +562,166 @@ pub fn decompress_payload(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String
     Ok(out)
 }
 
+/// Stateful streaming RFC 1950 (`Content-Encoding: deflate`) decoder around
+/// `flate2::Decompress::new(true)`.
+///
+/// Unlike `flate2::write::ZlibDecoder`, this tracks `flate2::Status::StreamEnd`
+/// so truncated or mid-stream corrupted streams fail on `feed()`/`finish()`
+/// instead of silently returning `Ok` with partial data, streams output in
+/// bounded 32 KiB chunks, and latches `failed` on error (sticky failure).
+struct StreamingZlibDecoder {
+    decompress: flate2::Decompress,
+    fed_any_bytes: bool,
+    reached_stream_end: bool,
+    failed: bool,
+}
+
+impl StreamingZlibDecoder {
+    fn new() -> Self {
+        Self {
+            decompress: flate2::Decompress::new(true),
+            fed_any_bytes: false,
+            reached_stream_end: false,
+            failed: false,
+        }
+    }
+
+    fn feed<F: FnMut(&[u8])>(&mut self, input: &[u8], mut on_output: F) -> Result<(), String> {
+        if self.failed {
+            return Err("Deflate streaming decompression error: decoder in failed state".to_string());
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        self.fed_any_bytes = true;
+
+        let mut offset = 0usize;
+        let mut chunk_buf = [0u8; 32 * 1024];
+
+        while offset < input.len() && !self.reached_stream_end {
+            let before_in = self.decompress.total_in();
+            let before_out = self.decompress.total_out();
+            let status = match self.decompress.decompress(
+                &input[offset..],
+                &mut chunk_buf,
+                flate2::FlushDecompress::None,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(format!("Deflate streaming decompression error: {}", e));
+                }
+            };
+            let consumed = (self.decompress.total_in() - before_in) as usize;
+            let produced = (self.decompress.total_out() - before_out) as usize;
+            offset += consumed;
+
+            if produced > 0 {
+                on_output(&chunk_buf[..produced]);
+            }
+
+            match status {
+                flate2::Status::StreamEnd => {
+                    self.reached_stream_end = true;
+                    break;
+                }
+                flate2::Status::Ok | flate2::Status::BufError => {
+                    if consumed == 0 && produced == 0 {
+                        self.failed = true;
+                        return Err(
+                            "Deflate streaming decompression error: decoder made no progress"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Drain any remaining buffered decompressed bytes for the fed input.
+        while !self.reached_stream_end {
+            let before_out = self.decompress.total_out();
+            let status = match self.decompress.decompress(
+                &[],
+                &mut chunk_buf,
+                flate2::FlushDecompress::None,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(format!("Deflate streaming decompression error: {}", e));
+                }
+            };
+            let produced = (self.decompress.total_out() - before_out) as usize;
+            if produced > 0 {
+                on_output(&chunk_buf[..produced]);
+            }
+            match status {
+                flate2::Status::StreamEnd => {
+                    self.reached_stream_end = true;
+                    break;
+                }
+                flate2::Status::Ok | flate2::Status::BufError => {
+                    if produced == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish<F: FnMut(&[u8])>(mut self, mut on_output: F) -> Result<(), String> {
+        if self.failed {
+            return Err("Deflate finish error: decoder in failed state".to_string());
+        }
+        if !self.fed_any_bytes {
+            return Ok(());
+        }
+
+        let mut chunk_buf = [0u8; 32 * 1024];
+        while !self.reached_stream_end {
+            let before_out = self.decompress.total_out();
+            let status = match self.decompress.decompress(
+                &[],
+                &mut chunk_buf,
+                flate2::FlushDecompress::Finish,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(format!("Deflate finish error: {}", e));
+                }
+            };
+            let produced = (self.decompress.total_out() - before_out) as usize;
+            if produced > 0 {
+                on_output(&chunk_buf[..produced]);
+            }
+            match status {
+                flate2::Status::StreamEnd => {
+                    self.reached_stream_end = true;
+                    break;
+                }
+                flate2::Status::Ok | flate2::Status::BufError => {
+                    if produced == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !self.reached_stream_end {
+            self.failed = true;
+            return Err("Deflate finish error: truncated or incomplete stream".to_string());
+        }
+
+        Ok(())
+    }
+}
+
 enum StreamDecompressorInner {
     Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
-    Deflate(flate2::write::ZlibDecoder<Vec<u8>>),
+    Deflate(StreamingZlibDecoder),
     Brotli(brotli::DecompressorWriter<Vec<u8>>),
     Zstd(RawZstdStream),
 }
@@ -583,7 +740,7 @@ impl StreamDecompressor {
                 StreamDecompressorInner::Gzip(flate2::write::MultiGzDecoder::new(Vec::new()))
             }
             "deflate" => {
-                StreamDecompressorInner::Deflate(flate2::write::ZlibDecoder::new(Vec::new()))
+                StreamDecompressorInner::Deflate(StreamingZlibDecoder::new())
             }
             "br" => {
                 StreamDecompressorInner::Brotli(brotli::DecompressorWriter::new(Vec::new(), 4096))
@@ -613,12 +770,7 @@ impl StreamDecompressor {
                 }
             }
             StreamDecompressorInner::Deflate(d) => {
-                d.write_all(chunk).map_err(|e| format!("Deflate streaming decompression error: {}", e))?;
-                let buf = d.get_mut();
-                if !buf.is_empty() {
-                    on_output(buf);
-                    buf.clear();
-                }
+                d.feed(chunk, &mut on_output)?;
             }
             StreamDecompressorInner::Brotli(d) => {
                 d.write_all(chunk).map_err(|e| format!("Brotli streaming decompression error: {}", e))?;
@@ -653,7 +805,8 @@ impl StreamDecompressor {
                 d.finish().map_err(|e| format!("Gzip finish error: {}", e))?
             }
             StreamDecompressorInner::Deflate(d) => {
-                d.finish().map_err(|e| format!("Deflate finish error: {}", e))?
+                d.finish(&mut on_output)?;
+                Vec::new()
             }
             StreamDecompressorInner::Brotli(mut d) => {
                 let _ = d.close();
@@ -747,6 +900,123 @@ mod tests {
         }).expect("finish deflate decompressor");
 
         assert_eq!(output, original);
+    }
+
+    #[test]
+    fn test_streaming_decompress_deflate_truncated_finish_fails() {
+        use flate2::write::ZlibEncoder;
+        let mut original = Vec::with_capacity(4096);
+        let mut x: u32 = 0x9E37_79B9;
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            original.push((x & 0xFF) as u8);
+        }
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&original).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() > 250);
+
+        for &cut in &[12usize, 200, compressed.len() - 1] {
+            let truncated = &compressed[..cut];
+            let mut decompressor =
+                StreamDecompressor::new("deflate").expect("create deflate decompressor");
+            let mut output = Vec::new();
+            for chunk in truncated.chunks(13) {
+                decompressor
+                    .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                    .expect("feed truncated deflate chunk");
+            }
+            let err = decompressor
+                .finish(|decompressed| output.extend_from_slice(decompressed))
+                .expect_err("truncated deflate stream must fail finish");
+            assert!(
+                err.contains("truncated or incomplete stream"),
+                "expected truncated error for cut={}, got: {}",
+                cut,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn test_streaming_decompress_deflate_midstream_corrupted_fails() {
+        use flate2::write::ZlibEncoder;
+        let mut original = Vec::with_capacity(4096);
+        let mut x: u32 = 0x9E37_79B9;
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            original.push((x & 0xFF) as u8);
+        }
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&original).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() > 250);
+
+        let garbage = b"\xff\x00\xfe\x01\xde\xad\xbe\xef\x13\x37\xca\xfe\xba\xbe\x42\x99".repeat(8);
+        for &cut in &[12usize, 200] {
+            let mut corrupted = compressed[..cut].to_vec();
+            corrupted.extend_from_slice(&garbage);
+
+            let mut decompressor =
+                StreamDecompressor::new("deflate").expect("create deflate decompressor");
+            let mut output = Vec::new();
+            let mut failed_in_feed = false;
+            for chunk in corrupted.chunks(17) {
+                if decompressor
+                    .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                    .is_err()
+                {
+                    failed_in_feed = true;
+                    break;
+                }
+            }
+            if failed_in_feed {
+                // Sticky failure: subsequent feed and finish must remain failed.
+                assert!(
+                    decompressor.feed(&compressed, |_| {}).is_err(),
+                    "feed after deflate error must stay failed (cut={})",
+                    cut
+                );
+                assert!(
+                    decompressor.finish(|_| {}).is_err(),
+                    "finish after deflate error must stay failed (cut={})",
+                    cut
+                );
+            } else {
+                assert!(
+                    decompressor
+                        .finish(|decompressed| output.extend_from_slice(decompressed))
+                        .is_err(),
+                    "corrupted deflate stream (cut={}) must fail on finish",
+                    cut
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_streaming_decompress_deflate_empty_zlib_stream_ok() {
+        use flate2::write::ZlibEncoder;
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"").unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut decompressor =
+            StreamDecompressor::new("deflate").expect("create deflate decompressor");
+        let mut output = Vec::new();
+        for chunk in compressed.chunks(1) {
+            decompressor
+                .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                .expect("feed empty zlib stream byte");
+        }
+        decompressor
+            .finish(|decompressed| output.extend_from_slice(decompressed))
+            .expect("finish empty zlib stream");
+        assert!(output.is_empty());
     }
 
     #[test]
