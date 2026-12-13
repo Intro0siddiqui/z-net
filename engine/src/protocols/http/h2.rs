@@ -546,7 +546,47 @@ impl<S: Read + Write> H2Session<S> {
                         .unwrap_or("OK");
 
                     if let Some(st) = self.active_streams.get_mut(&stream_id) {
-                        let is_no_body_response = st.is_head || status == 204 || status == 304 || end_stream;
+                        if st.headers_dispatched {
+                            // Trailing HEADERS (trailers): HPACK was already
+                            // decoded above to keep the dynamic table in sync.
+                            // Trailers carry no :status, so falling through would
+                            // fabricate a second 200 OK Headers event. There is
+                            // no trailer-merge path in the callbacks, so ignore
+                            // the trailer fields; only honor END_STREAM by
+                            // finishing any decompressor and completing the stream.
+                            if end_stream {
+                                if let Some(dec) = st.decompressor.take() {
+                                    let mut tail = Vec::new();
+                                    dec.finish(|s| tail.extend_from_slice(s))
+                                        .map_err(|e| format!("h2 decompression finish error: {}", e))?;
+                                    if !tail.is_empty() {
+                                        out.push(H2MuxEvent::Data {
+                                            stream_id,
+                                            data: tail,
+                                        });
+                                    }
+                                }
+                                self.active_streams.remove(&stream_id);
+                                self.codec.remove_stream(stream_id);
+                                out.push(H2MuxEvent::Complete { stream_id });
+                            }
+                            continue;
+                        }
+
+                        // Empty-body responses must preserve content-encoding /
+                        // content-length instead of stripping them for a
+                        // decompressor that will never see bytes: HEAD/204/304,
+                        // END_STREAM on HEADERS, or content-length: 0 (the
+                        // HEADERS + 0-byte DATA(END_STREAM) form, mirroring
+                        // the h1 client check in http/client.rs).
+                        let content_length_zero = headers_vec.iter().any(|(k, v)| {
+                            k.eq_ignore_ascii_case("content-length") && v.trim() == "0"
+                        });
+                        let is_no_body_response = st.is_head
+                            || status == 204
+                            || status == 304
+                            || end_stream
+                            || content_length_zero;
                         let should_decompress = st.transparent_decompression
                             && !st.has_range_header
                             && status != 206
@@ -1708,6 +1748,192 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k.eq_ignore_ascii_case("content-length") && v == "0"),
             "H2 empty 200 must preserve content-length: 0, got {:?}",
+            got_headers
+        );
+    }
+
+    #[test]
+    fn test_h2_trailing_headers_do_not_double_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local h2 trailers server");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut codec = H2Codec::new();
+            let mut enc = HpackEncoder::new();
+            let mut buf = [0u8; 4096];
+
+            loop {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let events = codec.process(&buf[..n]).expect("server decode");
+                for ev in events {
+                    if let H2Event::Settings { ack: false, .. } = ev {
+                        conn.write_all(&H2Codec::create_settings()).unwrap();
+                        conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                        conn.flush().unwrap();
+                    } else if let H2Event::Headers { stream_id, .. } = ev {
+                        let resp_hdrs = vec![
+                            H2Header::new(":status", "200"),
+                            H2Header::new("content-type", "text/plain"),
+                        ];
+                        let block = enc.encode(&resp_hdrs);
+                        conn.write_all(&H2Codec::create_headers_frame(stream_id, &block, false))
+                            .unwrap();
+                        for f in H2Codec::create_data_frames(stream_id, b"hello ", false, 16384) {
+                            conn.write_all(&f).unwrap();
+                        }
+                        // Trailers: HEADERS without :status, END_STREAM set.
+                        let trailer_block = enc.encode(&[H2Header::new("x-trailer", "yes")]);
+                        conn.write_all(&H2Codec::create_headers_frame(
+                            stream_id,
+                            &trailer_block,
+                            true,
+                        ))
+                        .unwrap();
+                        conn.flush().unwrap();
+                        let _ = conn.shutdown(Shutdown::Write);
+                        while conn.read(&mut buf).unwrap_or(0) > 0 {}
+                        return;
+                    }
+                }
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).expect("connect to local h2 server");
+        let opts = HttpRequestOptions::new("GET", &format!("http://{}/trailers", addr));
+        let mut headers_calls = 0usize;
+        let mut got_status = 0;
+        let mut got_headers = Vec::new();
+        let mut got_body = Vec::new();
+        let mut got_complete = false;
+
+        let res = Http2Client::execute_streaming(
+            client_tcp,
+            &opts,
+            None,
+            |status, _reason, headers| {
+                headers_calls += 1;
+                got_status = status;
+                got_headers = headers.to_vec();
+            },
+            |chunk| got_body.extend_from_slice(chunk),
+            |comp| got_complete = comp,
+            || false,
+        );
+
+        server_thread.join().expect("server join");
+        assert!(res.is_ok(), "H2 trailers request failed: {:?}", res.err());
+        assert_eq!(
+            headers_calls, 1,
+            "trailers must not emit a second Headers event"
+        );
+        assert_eq!(got_status, 200);
+        assert_eq!(got_body, b"hello ");
+        assert!(got_complete);
+        assert!(
+            got_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain"),
+            "first response headers must be kept, got {:?}",
+            got_headers
+        );
+        assert!(
+            !got_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-trailer")),
+            "trailer fields are ignored, got {:?}",
+            got_headers
+        );
+    }
+
+    #[test]
+    fn test_h2_empty_200_headers_then_empty_data_preserves_encoding_and_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local h2 empty-data server");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut codec = H2Codec::new();
+            let mut enc = HpackEncoder::new();
+            let mut buf = [0u8; 4096];
+
+            loop {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let events = codec.process(&buf[..n]).expect("server decode");
+                for ev in events {
+                    if let H2Event::Settings { ack: false, .. } = ev {
+                        conn.write_all(&H2Codec::create_settings()).unwrap();
+                        conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                        conn.flush().unwrap();
+                    } else if let H2Event::Headers { stream_id, .. } = ev {
+                        let resp_hdrs = vec![
+                            H2Header::new(":status", "200"),
+                            H2Header::new("content-encoding", "gzip"),
+                            H2Header::new("content-length", "0"),
+                        ];
+                        let block = enc.encode(&resp_hdrs);
+                        // END_STREAM is NOT on HEADERS; it is on the 0-byte DATA.
+                        conn.write_all(&H2Codec::create_headers_frame(stream_id, &block, false))
+                            .unwrap();
+                        for f in H2Codec::create_data_frames(stream_id, b"", true, 16384) {
+                            conn.write_all(&f).unwrap();
+                        }
+                        conn.flush().unwrap();
+                        let _ = conn.shutdown(Shutdown::Write);
+                        while conn.read(&mut buf).unwrap_or(0) > 0 {}
+                        return;
+                    }
+                }
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).expect("connect to local h2 server");
+        let opts = HttpRequestOptions::new("GET", &format!("http://{}/empty-data", addr));
+        let mut got_status = 0;
+        let mut got_headers = Vec::new();
+        let mut got_body = Vec::new();
+        let mut got_complete = false;
+
+        let res = Http2Client::execute_streaming(
+            client_tcp,
+            &opts,
+            None,
+            |status, _reason, headers| {
+                got_status = status;
+                got_headers = headers.to_vec();
+            },
+            |chunk| got_body.extend_from_slice(chunk),
+            |comp| got_complete = comp,
+            || false,
+        );
+
+        server_thread.join().expect("server join");
+        assert!(
+            res.is_ok(),
+            "H2 empty 200 via 0-byte DATA failed: {:?}",
+            res.err()
+        );
+        assert_eq!(got_status, 200);
+        assert!(got_body.is_empty());
+        assert!(got_complete);
+        assert!(
+            got_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"),
+            "H2 empty DATA 200 must preserve content-encoding: gzip, got {:?}",
+            got_headers
+        );
+        assert!(
+            got_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-length") && v == "0"),
+            "H2 empty DATA 200 must preserve content-length: 0, got {:?}",
             got_headers
         );
     }

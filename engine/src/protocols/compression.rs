@@ -6,7 +6,7 @@
 //! any extra linker flags.
 
 use std::ffi::{c_int, c_uchar, c_void};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 
 use brotli::Decompressor as BrotliReader;
 use zstd::stream::Decoder as ZstdReaderInner;
@@ -18,11 +18,125 @@ struct BrotliDecoderState {
 }
 
 struct ZstdDecoderState {
+    stream: RawZstdStream,
+    pending_offset: usize,
+}
+
+/// Shared raw-zstd streaming state used by both the C FFI decoder
+/// (`ZstdDecoderState`) and the Rust `StreamDecompressor` (used by h2/h3).
+///
+/// Tracks frame completion so a truncated frame is detected on finish
+/// instead of being silently accepted, and latches `failed` on any
+/// decode/reinit error so later feed/finish calls keep failing
+/// (sticky failure) instead of a later `finish()` reporting success.
+struct RawZstdStream {
     decoder: zstd::stream::raw::Decoder<'static>,
     output: Vec<u8>,
-    pending_offset: usize,
     fed_any_bytes: bool,
     finished_frame: bool,
+    failed: bool,
+}
+
+/// Error from `RawZstdStream::feed`: `code` is the FFI return code
+/// (-2 decode/reinit, -3 drain/flush) and `error` is the underlying
+/// io error for the Rust streaming wrapper.
+struct RawZstdFeedError {
+    code: c_int,
+    error: io::Error,
+}
+
+impl RawZstdStream {
+    fn new() -> Option<Self> {
+        zstd::stream::raw::Decoder::new().ok().map(|decoder| Self {
+            decoder,
+            output: Vec::new(),
+            fed_any_bytes: false,
+            finished_frame: false,
+            failed: false,
+        })
+    }
+
+    fn feed(&mut self, input: &[u8]) -> Result<(), RawZstdFeedError> {
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+
+        if self.failed {
+            return Err(RawZstdFeedError {
+                code: -2,
+                error: io::Error::new(ErrorKind::InvalidData, "zstd decoder in failed state"),
+            });
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+
+        self.fed_any_bytes = true;
+        let mut src = InBuffer::around(input);
+        let mut chunk_buf = [0u8; 32 * 1024];
+        while src.pos < src.src.len() {
+            if self.finished_frame {
+                if let Err(e) = self.decoder.reinit() {
+                    self.failed = true;
+                    return Err(RawZstdFeedError { code: -2, error: e });
+                }
+                self.finished_frame = false;
+            }
+            let mut dst = OutBuffer::around(&mut chunk_buf[..]);
+            let hint = match self.decoder.run(&mut src, &mut dst) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(RawZstdFeedError { code: -2, error: e });
+                }
+            };
+            if !dst.as_slice().is_empty() {
+                self.output.extend_from_slice(dst.as_slice());
+            }
+            if hint == 0 {
+                self.finished_frame = true;
+            }
+        }
+        while !self.finished_frame {
+            let mut empty_src = InBuffer::around(&[]);
+            let mut dst = OutBuffer::around(&mut chunk_buf[..]);
+            let hint = match self.decoder.run(&mut empty_src, &mut dst) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(RawZstdFeedError { code: -3, error: e });
+                }
+            };
+            if !dst.as_slice().is_empty() {
+                self.output.extend_from_slice(dst.as_slice());
+            }
+            if hint == 0 {
+                self.finished_frame = true;
+                break;
+            }
+            if dst.as_slice().is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(), io::Error> {
+        if self.failed {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "zstd decoder in failed state",
+            ));
+        }
+        if !self.fed_any_bytes {
+            return Ok(());
+        }
+        if !self.finished_frame {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "truncated zstd frame",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn drain_buffered_output(buf: &mut Vec<u8>, pending_offset: &mut usize, out_slice: &mut [u8]) -> usize {
@@ -122,15 +236,12 @@ pub extern "C" fn znet_brotli_decoder_free(handle: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn znet_zstd_decoder_new() -> *mut c_void {
-    match zstd::stream::raw::Decoder::new() {
-        Ok(decoder) => Box::into_raw(Box::new(ZstdDecoderState {
-            decoder,
-            output: Vec::new(),
+    match RawZstdStream::new() {
+        Some(stream) => Box::into_raw(Box::new(ZstdDecoderState {
+            stream,
             pending_offset: 0,
-            fed_any_bytes: false,
-            finished_frame: false,
         })) as *mut c_void,
-        Err(_) => std::ptr::null_mut(),
+        None => std::ptr::null_mut(),
     }
 }
 
@@ -143,13 +254,15 @@ pub extern "C" fn znet_zstd_decoder_feed(
     out_cap: usize,
     out_produced: *mut usize,
 ) -> c_int {
-    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
-
-    if handle.is_null()
-        || (input.is_null() && input_len > 0)
-        || out_buf.is_null()
-        || out_produced.is_null()
-    {
+    // Callers may read *out_produced unconditionally after a call, so
+    // zero it upfront: every error return below leaves it at 0.
+    if out_produced.is_null() {
+        return -1;
+    }
+    unsafe {
+        *out_produced = 0;
+    }
+    if handle.is_null() || (input.is_null() && input_len > 0) || out_buf.is_null() {
         return -1;
     }
     unsafe {
@@ -161,51 +274,16 @@ pub extern "C" fn znet_zstd_decoder_feed(
         };
         let out_slice = std::slice::from_raw_parts_mut(out_buf, out_cap);
 
-        if !in_slice.is_empty() {
-            state.fed_any_bytes = true;
-            let mut src = InBuffer::around(in_slice);
-            let mut chunk_buf = [0u8; 32 * 1024];
-            while src.pos < src.src.len() {
-                if state.finished_frame {
-                    if state.decoder.reinit().is_err() {
-                        return -2;
-                    }
-                    state.finished_frame = false;
-                }
-                let mut dst = OutBuffer::around(&mut chunk_buf[..]);
-                let hint = match state.decoder.run(&mut src, &mut dst) {
-                    Ok(h) => h,
-                    Err(_) => return -2,
-                };
-                if !dst.as_slice().is_empty() {
-                    state.output.extend_from_slice(dst.as_slice());
-                }
-                if hint == 0 {
-                    state.finished_frame = true;
-                }
-            }
-            while !state.finished_frame {
-                let mut empty_src = InBuffer::around(&[]);
-                let mut dst = OutBuffer::around(&mut chunk_buf[..]);
-                let hint = match state.decoder.run(&mut empty_src, &mut dst) {
-                    Ok(h) => h,
-                    Err(_) => return -3,
-                };
-                if !dst.as_slice().is_empty() {
-                    state.output.extend_from_slice(dst.as_slice());
-                }
-                if hint == 0 {
-                    state.finished_frame = true;
-                    break;
-                }
-                if dst.as_slice().is_empty() {
-                    break;
-                }
-            }
+        // Sticky failure (including reinit errors) is latched in
+        // RawZstdStream; a failed state keeps returning an error here
+        // and in finish() instead of reporting success.
+        if let Err(e) = state.stream.feed(in_slice) {
+            *out_produced = 0;
+            return e.code;
         }
 
         let produced = drain_buffered_output(
-            &mut state.output,
+            &mut state.stream.output,
             &mut state.pending_offset,
             out_slice,
         );
@@ -221,10 +299,9 @@ pub extern "C" fn znet_zstd_decoder_finish(handle: *mut c_void) -> c_int {
     }
     unsafe {
         let state = &mut *(handle as *mut ZstdDecoderState);
-        if !state.fed_any_bytes {
-            return 0;
-        }
-        if !state.finished_frame {
+        // Failed (sticky), never-fed, truncated, and complete frames are
+        // all distinguished by RawZstdStream::finish.
+        if state.stream.finish().is_err() {
             return -2;
         }
         0
@@ -303,7 +380,7 @@ enum StreamDecompressorInner {
     Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
     Deflate(flate2::write::ZlibDecoder<Vec<u8>>),
     Brotli(brotli::DecompressorWriter<Vec<u8>>),
-    Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
+    Zstd(RawZstdStream),
 }
 
 /// Progressive streaming decompressor supporting gzip, deflate, br, and zstd.
@@ -325,10 +402,7 @@ impl StreamDecompressor {
             "br" => {
                 StreamDecompressorInner::Brotli(brotli::DecompressorWriter::new(Vec::new(), 4096))
             }
-            "zstd" => {
-                let decoder = zstd::stream::write::Decoder::new(Vec::new()).ok()?;
-                StreamDecompressorInner::Zstd(decoder)
-            }
+            "zstd" => StreamDecompressorInner::Zstd(RawZstdStream::new()?),
             _ => return None,
         };
         Some(Self {
@@ -369,12 +443,16 @@ impl StreamDecompressor {
                 }
             }
             StreamDecompressorInner::Zstd(d) => {
-                d.write_all(chunk).map_err(|e| format!("Zstd streaming decompression error: {}", e))?;
-                d.flush().map_err(|e| format!("Zstd flush error: {}", e))?;
-                let buf = d.get_mut();
-                if !buf.is_empty() {
-                    on_output(buf);
-                    buf.clear();
+                d.feed(chunk).map_err(|e| {
+                    if e.code == -3 {
+                        format!("Zstd flush error: {}", e.error)
+                    } else {
+                        format!("Zstd streaming decompression error: {}", e.error)
+                    }
+                })?;
+                if !d.output.is_empty() {
+                    on_output(&d.output);
+                    d.output.clear();
                 }
             }
         }
@@ -399,9 +477,14 @@ impl StreamDecompressor {
                 let _ = d.close();
                 d.into_inner().map_err(|_| "Brotli close/finish error".to_string())?
             }
-            StreamDecompressorInner::Zstd(mut d) => {
-                let _ = d.flush();
-                d.into_inner()
+            StreamDecompressorInner::Zstd(d) => {
+                // Truncated (fed bytes but no complete frame) and sticky
+                // decode failures must error here instead of silently
+                // accepting the partial output. The outer fed_any_bytes
+                // guard above already covers the never-fed empty case.
+                d.finish()
+                    .map_err(|e| format!("Zstd finish error: {}", e))?;
+                d.output
             }
         };
         if !remaining.is_empty() {
@@ -529,6 +612,54 @@ mod tests {
         }).expect("finish zstd decompressor");
 
         assert_eq!(output, original);
+    }
+
+    #[test]
+    fn test_streaming_decompress_zstd_truncated_finish_fails() {
+        let original =
+            b"Truncated zstd streaming payload that must not finish cleanly! ".repeat(40);
+        let compressed = zstd::encode_all(&original[..], 3).unwrap();
+        let truncated = &compressed[..compressed.len() / 2];
+
+        let mut decompressor = StreamDecompressor::new("zstd").expect("create zstd decompressor");
+        let mut output = Vec::new();
+        for chunk in truncated.chunks(19) {
+            decompressor
+                .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                .expect("feed truncated chunk");
+        }
+
+        let err = decompressor
+            .finish(|decompressed| output.extend_from_slice(decompressed))
+            .expect_err("truncated zstd frame must fail finish");
+        assert!(
+            err.contains("truncated zstd frame"),
+            "truncated finish error must mention truncated zstd frame, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_streaming_decompress_zstd_multi_frame_chunks() {
+        let first = b"first zstd frame payload ".repeat(20);
+        let second = b"second zstd frame payload ".repeat(20);
+        let mut compressed = zstd::encode_all(&first[..], 3).unwrap();
+        compressed.extend_from_slice(&zstd::encode_all(&second[..], 3).unwrap());
+
+        let mut decompressor = StreamDecompressor::new("zstd").expect("create zstd decompressor");
+        let mut output = Vec::new();
+        for chunk in compressed.chunks(23) {
+            decompressor
+                .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                .expect("feed multi-frame chunk");
+        }
+        decompressor
+            .finish(|decompressed| output.extend_from_slice(decompressed))
+            .expect("finish multi-frame zstd decompressor");
+
+        let mut expected = first.clone();
+        expected.extend_from_slice(&second);
+        assert_eq!(output, expected);
     }
 
     #[test]
@@ -856,5 +987,74 @@ mod tests {
         assert_eq!(znet_zstd_decoder_finish(ok_handle), 0);
         znet_zstd_decoder_free(ok_handle);
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn test_ffi_zstd_decoder_sticky_failure_and_out_produced_zeroed() {
+        let mut out_buf = [0u8; 64];
+
+        // Null handle: error, and *out_produced is zeroed (sentinel cleared).
+        let mut produced: usize = 999;
+        assert_eq!(
+            znet_zstd_decoder_feed(
+                std::ptr::null_mut(),
+                b"x".as_ptr(),
+                1,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut produced,
+            ),
+            -1
+        );
+        assert_eq!(produced, 0);
+
+        // Garbage input fails the decode; the failure is sticky.
+        let handle = znet_zstd_decoder_new();
+        assert!(!handle.is_null());
+        let garbage = b"this is definitely not a zstd frame at all, repeated! ".repeat(4);
+        produced = 999;
+        let rc = znet_zstd_decoder_feed(
+            handle,
+            garbage.as_ptr(),
+            garbage.len(),
+            out_buf.as_mut_ptr(),
+            out_buf.len(),
+            &mut produced,
+        );
+        assert!(rc < 0, "garbage zstd input must error, got {}", rc);
+        assert_eq!(produced, 0, "error return must zero *out_produced");
+
+        // finish() on the failed state must error, not report success.
+        assert_eq!(znet_zstd_decoder_finish(handle), -2);
+
+        // Sticky: feeding valid bytes (and draining) after the failure
+        // keeps erroring with *out_produced zeroed.
+        let valid = zstd::encode_all(b"valid payload after failure".as_ref(), 3).unwrap();
+        produced = 999;
+        let rc = znet_zstd_decoder_feed(
+            handle,
+            valid.as_ptr(),
+            valid.len(),
+            out_buf.as_mut_ptr(),
+            out_buf.len(),
+            &mut produced,
+        );
+        assert!(rc < 0, "feed after failure must stay failed, got {}", rc);
+        assert_eq!(produced, 0);
+
+        produced = 999;
+        let rc = znet_zstd_decoder_feed(
+            handle,
+            std::ptr::null(),
+            0,
+            out_buf.as_mut_ptr(),
+            out_buf.len(),
+            &mut produced,
+        );
+        assert!(rc < 0, "drain after failure must stay failed, got {}", rc);
+        assert_eq!(produced, 0);
+
+        assert_eq!(znet_zstd_decoder_finish(handle), -2);
+        znet_zstd_decoder_free(handle);
     }
 }
