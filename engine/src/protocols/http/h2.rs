@@ -523,15 +523,19 @@ impl<S: Read + Write> H2Session<S> {
                     })?;
 
                     let mut status: u16 = 200;
+                    let mut has_pseudo_header = false;
                     let mut headers_vec = Vec::with_capacity(decoded.len());
                     for h in decoded {
                         let name = String::from_utf8_lossy(&h.name).to_string();
                         let value = String::from_utf8_lossy(&h.value).to_string();
-                        if name == ":status" {
-                            if let Ok(code) = value.parse::<u16>() {
-                                status = code;
+                        if name.starts_with(':') {
+                            has_pseudo_header = true;
+                            if name == ":status" {
+                                if let Ok(code) = value.parse::<u16>() {
+                                    status = code;
+                                }
                             }
-                        } else if !name.starts_with(':') {
+                        } else {
                             headers_vec.push((name, value));
                         }
                     }
@@ -540,12 +544,9 @@ impl<S: Read + Write> H2Session<S> {
                         if st.headers_dispatched {
                             // Trailing HEADERS (trailers): HPACK was already
                             // decoded above to keep the dynamic table in sync.
-                            // Checked before the 1xx informational check so a
-                            // trailing HEADERS carrying `:status: 1xx` still
-                            // runs stream cleanup and RFC 9113 §8.1 validation.
-                            if !end_stream {
-                                // RFC 9113 §8.1: trailing HEADERS without END_STREAM
-                                // is a stream PROTOCOL_ERROR (0x1).
+                            // RFC 9113 §8.1 / §8.3: trailing HEADERS must set
+                            // END_STREAM and must not carry pseudo-headers.
+                            if !end_stream || has_pseudo_header {
                                 self.active_streams.remove(&stream_id);
                                 self.codec.remove_stream(stream_id);
                                 let _ = self
@@ -558,10 +559,22 @@ impl<S: Read + Write> H2Session<S> {
                                 });
                                 continue;
                             }
-                            if let Some(dec) = st.decompressor.take() {
+                            let decompressor = st.decompressor.take();
+                            self.active_streams.remove(&stream_id);
+                            self.codec.remove_stream(stream_id);
+                            if let Some(dec) = decompressor {
                                 let mut tail = Vec::new();
-                                dec.finish(|s| tail.extend_from_slice(s))
-                                    .map_err(|e| format!("h2 decompression finish error: {}", e))?;
+                                if dec.finish(|s| tail.extend_from_slice(s)).is_err() {
+                                    let _ = self
+                                        .stream
+                                        .write_all(&H2Codec::create_rst_stream(stream_id, 0x1));
+                                    let _ = self.stream.flush();
+                                    out.push(H2MuxEvent::StreamReset {
+                                        stream_id,
+                                        error_code: 0x1,
+                                    });
+                                    continue;
+                                }
                                 if !tail.is_empty() {
                                     out.push(H2MuxEvent::Data {
                                         stream_id,
@@ -569,13 +582,23 @@ impl<S: Read + Write> H2Session<S> {
                                     });
                                 }
                             }
-                            self.active_streams.remove(&stream_id);
-                            self.codec.remove_stream(stream_id);
                             out.push(H2MuxEvent::Complete { stream_id });
                             continue;
                         }
 
                         if (100..200).contains(&status) {
+                            if end_stream {
+                                self.active_streams.remove(&stream_id);
+                                self.codec.remove_stream(stream_id);
+                                let _ = self
+                                    .stream
+                                    .write_all(&H2Codec::create_rst_stream(stream_id, 0x1));
+                                let _ = self.stream.flush();
+                                out.push(H2MuxEvent::StreamReset {
+                                    stream_id,
+                                    error_code: 0x1,
+                                });
+                            }
                             continue;
                         }
 
@@ -1950,8 +1973,131 @@ mod tests {
     }
 
     #[test]
-    fn test_h2_trailing_headers_with_1xx_status_still_cleans_up_stream() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local h2 1xx-trailers server");
+    fn test_h2_trailing_headers_with_pseudo_header_resets_with_protocol_error() {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("bind local h2 pseudo-trailers server");
+        let addr = listener.local_addr().unwrap();
+        let (rst_tx, rst_rx) = mpsc::channel::<(u32, u32)>();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut codec = H2Codec::new();
+            let mut enc = HpackEncoder::new();
+            let mut buf = [0u8; 4096];
+
+            loop {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let events = codec.process(&buf[..n]).expect("server decode");
+                for ev in events {
+                    match ev {
+                        H2Event::Settings { ack: false, .. } => {
+                            conn.write_all(&H2Codec::create_settings()).unwrap();
+                            conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                            conn.flush().unwrap();
+                        }
+                        H2Event::Headers { stream_id, .. } => {
+                            let resp_hdrs = vec![
+                                H2Header::new(":status", "200"),
+                                H2Header::new("content-type", "text/plain"),
+                            ];
+                            let block = enc.encode(&resp_hdrs);
+                            conn.write_all(&H2Codec::create_headers_frame(
+                                stream_id, &block, false,
+                            ))
+                            .unwrap();
+                            for f in H2Codec::create_data_frames(stream_id, b"hello", false, 16384)
+                            {
+                                conn.write_all(&f).unwrap();
+                            }
+                            // RFC 9113 §8.3 violation: trailing HEADERS carrying `:status: 100`.
+                            let trailer_block = enc.encode(&[
+                                H2Header::new(":status", "100"),
+                                H2Header::new("x-trailer", "done"),
+                            ]);
+                            conn.write_all(&H2Codec::create_headers_frame(
+                                stream_id,
+                                &trailer_block,
+                                true,
+                            ))
+                            .unwrap();
+                            conn.flush().unwrap();
+                        }
+                        H2Event::StreamReset {
+                            stream_id,
+                            error_code,
+                        } => {
+                            let _ = rst_tx.send((stream_id, error_code));
+                            let _ = conn.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).expect("connect to local h2 server");
+        let mut session = H2Session::new(client_tcp).expect("H2Session::new");
+        let opts = HttpRequestOptions::new("GET", &format!("http://{}/pseudo-trailers", addr));
+        let stream_id = session.submit_request(&opts).expect("submit_request");
+
+        let mut saw_headers = false;
+        let mut saw_reset: Option<(u32, u32)> = None;
+        for _ in 0..50 {
+            let events = session.drive_once().expect("drive_once");
+            for ev in events {
+                match ev {
+                    H2MuxEvent::Headers {
+                        stream_id: sid,
+                        status,
+                        ..
+                    } if sid == stream_id => {
+                        assert_eq!(status, 200);
+                        saw_headers = true;
+                    }
+                    H2MuxEvent::StreamReset {
+                        stream_id: sid,
+                        error_code,
+                    } if sid == stream_id => {
+                        saw_reset = Some((sid, error_code));
+                    }
+                    _ => {}
+                }
+            }
+            if saw_reset.is_some() {
+                break;
+            }
+        }
+
+        assert!(saw_headers, "expected initial 200 Headers event");
+        assert_eq!(
+            saw_reset,
+            Some((stream_id, 0x1)),
+            "pseudo-header in trailers must emit StreamReset with PROTOCOL_ERROR (0x1)"
+        );
+        assert_eq!(
+            session.active_stream_count(),
+            0,
+            "pseudo-header in trailing HEADERS must remove stream from active_streams"
+        );
+
+        let peer_rst = rst_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server must receive RST_STREAM");
+        assert_eq!(peer_rst, (stream_id, 0x1));
+
+        drop(session);
+        server_thread.join().expect("server join");
+    }
+
+    #[test]
+    fn test_h2_valid_trailing_headers_without_pseudo_headers_cleans_up_stream() {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("bind local h2 valid-trailers server");
         let addr = listener.local_addr().unwrap();
 
         let server_thread = std::thread::spawn(move || {
@@ -1982,11 +2128,7 @@ mod tests {
                         for f in H2Codec::create_data_frames(stream_id, b"hello", false, 16384) {
                             conn.write_all(&f).unwrap();
                         }
-                        // Malformed/unusual trailing HEADERS carrying `:status: 100` with END_STREAM.
-                        let trailer_block = enc.encode(&[
-                            H2Header::new(":status", "100"),
-                            H2Header::new("x-trailer", "done"),
-                        ]);
+                        let trailer_block = enc.encode(&[H2Header::new("x-trailer", "done")]);
                         conn.write_all(&H2Codec::create_headers_frame(
                             stream_id,
                             &trailer_block,
@@ -2004,7 +2146,7 @@ mod tests {
 
         let client_tcp = TcpStream::connect(addr).expect("connect to local h2 server");
         let mut session = H2Session::new(client_tcp).expect("H2Session::new");
-        let opts = HttpRequestOptions::new("GET", &format!("http://{}/1xx-trailers", addr));
+        let opts = HttpRequestOptions::new("GET", &format!("http://{}/valid-trailers", addr));
         let mut headers_calls = 0usize;
         let mut got_status = 0;
         let mut got_body = Vec::new();
@@ -2022,7 +2164,7 @@ mod tests {
             || false,
         );
 
-        assert!(res.is_ok(), "trailing 1xx HEADERS request failed: {:?}", res.err());
+        assert!(res.is_ok(), "valid trailers request failed: {:?}", res.err());
         assert_eq!(headers_calls, 1);
         assert_eq!(got_status, 200);
         assert_eq!(got_body, b"hello");
@@ -2030,7 +2172,7 @@ mod tests {
         assert_eq!(
             session.active_stream_count(),
             0,
-            "trailing HEADERS with :status 1xx must still remove stream from active_streams"
+            "valid trailers must clean up active_streams"
         );
 
         drop(session);
@@ -2152,6 +2294,290 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("server must receive RST_STREAM");
         assert_eq!(peer_rst, (stream_id, 0x1));
+
+        drop(session);
+        server_thread.join().expect("server join");
+    }
+
+    #[test]
+    fn test_h2_informational_1xx_with_end_stream_resets_and_cleans_up_stream() {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("bind local h2 1xx-end-stream server");
+        let addr = listener.local_addr().unwrap();
+        let (rst_tx, rst_rx) = mpsc::channel::<(u32, u32)>();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut codec = H2Codec::new();
+            let mut enc = HpackEncoder::new();
+            let mut buf = [0u8; 4096];
+
+            loop {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let events = codec.process(&buf[..n]).expect("server decode");
+                for ev in events {
+                    match ev {
+                        H2Event::Settings { ack: false, .. } => {
+                            conn.write_all(&H2Codec::create_settings()).unwrap();
+                            conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                            conn.flush().unwrap();
+                        }
+                        H2Event::Headers { stream_id, .. } => {
+                            let block = enc.encode(&[H2Header::new(":status", "100")]);
+                            // Protocol error: 1xx informational response with END_STREAM set.
+                            conn.write_all(&H2Codec::create_headers_frame(stream_id, &block, true))
+                                .unwrap();
+                            conn.flush().unwrap();
+                        }
+                        H2Event::StreamReset {
+                            stream_id,
+                            error_code,
+                        } => {
+                            let _ = rst_tx.send((stream_id, error_code));
+                            let _ = conn.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).expect("connect to local h2 server");
+        let mut session = H2Session::new(client_tcp).expect("H2Session::new");
+        let opts = HttpRequestOptions::new("GET", &format!("http://{}/1xx-end-stream", addr));
+        let stream_id = session.submit_request(&opts).expect("submit_request");
+
+        let mut saw_reset: Option<(u32, u32)> = None;
+        for _ in 0..50 {
+            let events = session.drive_once().expect("drive_once");
+            for ev in events {
+                if let H2MuxEvent::StreamReset {
+                    stream_id: sid,
+                    error_code,
+                } = ev
+                {
+                    if sid == stream_id {
+                        saw_reset = Some((sid, error_code));
+                    }
+                }
+            }
+            if saw_reset.is_some() {
+                break;
+            }
+        }
+
+        assert_eq!(
+            saw_reset,
+            Some((stream_id, 0x1)),
+            "1xx HEADERS with END_STREAM must emit StreamReset with PROTOCOL_ERROR (0x1)"
+        );
+        assert_eq!(
+            session.active_stream_count(),
+            0,
+            "1xx HEADERS with END_STREAM must clean up active_streams"
+        );
+
+        let peer_rst = rst_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server must receive RST_STREAM");
+        assert_eq!(peer_rst, (stream_id, 0x1));
+
+        drop(session);
+        server_thread.join().expect("server join");
+    }
+
+    #[test]
+    fn test_h2_trailing_headers_decompression_finish_error_resets_stream_and_preserves_hpack() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("bind local h2 trailer-decomp-err server");
+        let addr = listener.local_addr().unwrap();
+        let (rst_tx, rst_rx) = mpsc::channel::<(u32, u32)>();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut codec = H2Codec::new();
+            let mut enc = HpackEncoder::new();
+            let mut buf = [0u8; 8192];
+            let mut stream_ids = Vec::new();
+
+            while stream_ids.len() < 2 {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let events = codec.process(&buf[..n]).expect("server decode");
+                for ev in events {
+                    match ev {
+                        H2Event::Settings { ack: false, .. } => {
+                            conn.write_all(&H2Codec::create_settings()).unwrap();
+                            conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                            conn.flush().unwrap();
+                        }
+                        H2Event::Headers { stream_id, .. } => {
+                            stream_ids.push(stream_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(stream_ids.len(), 2);
+            let s1 = stream_ids[0];
+            let s2 = stream_ids[1];
+
+            // Build a truncated zlib stream so feed() succeeds and finish() fails.
+            let mut zenc = ZlibEncoder::new(Vec::new(), Compression::default());
+            zenc.write_all(b"payload that will be truncated before adler32 trailer")
+                .unwrap();
+            let full_zlib = zenc.finish().unwrap();
+            let truncated_zlib = &full_zlib[..full_zlib.len() - 4];
+
+            // Coalesce both streams' frames into a single write so drive_once()
+            // receives stream 1's failing trailer AND stream 2's HEADERS in the same batch.
+            let mut batch = Vec::new();
+
+            // Stream 1: 200 OK with deflate + truncated DATA + trailing HEADERS(END_STREAM).
+            let s1_hdrs = enc.encode(&[
+                H2Header::new(":status", "200"),
+                H2Header::new("content-encoding", "deflate"),
+            ]);
+            batch.extend_from_slice(&H2Codec::create_headers_frame(s1, &s1_hdrs, false));
+            for f in H2Codec::create_data_frames(s1, truncated_zlib, false, 16384) {
+                batch.extend_from_slice(&f);
+            }
+            let s1_trailers = enc.encode(&[H2Header::new("x-trailer-key", "trailer-val")]);
+            batch.extend_from_slice(&H2Codec::create_headers_frame(s1, &s1_trailers, true));
+
+            // Stream 2: 200 OK with custom headers (relying on HPACK table staying in sync) + DATA(END_STREAM).
+            let s2_hdrs = enc.encode(&[
+                H2Header::new(":status", "200"),
+                H2Header::new("x-custom-hpack", "synchronized-value"),
+                H2Header::new("x-trailer-key", "trailer-val"),
+            ]);
+            batch.extend_from_slice(&H2Codec::create_headers_frame(s2, &s2_hdrs, false));
+            for f in H2Codec::create_data_frames(s2, b"stream2-ok", true, 16384) {
+                batch.extend_from_slice(&f);
+            }
+
+            conn.write_all(&batch).unwrap();
+            conn.flush().unwrap();
+
+            // Wait for RST_STREAM on s1.
+            loop {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let events = codec.process(&buf[..n]).expect("server decode rst");
+                for ev in events {
+                    if let H2Event::StreamReset {
+                        stream_id,
+                        error_code,
+                    } = ev
+                    {
+                        let _ = rst_tx.send((stream_id, error_code));
+                        let _ = conn.shutdown(Shutdown::Both);
+                        return;
+                    }
+                }
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).expect("connect to local h2 server");
+        let mut session = H2Session::new(client_tcp).expect("H2Session::new");
+        let s1 = session
+            .submit_request(&HttpRequestOptions::new(
+                "GET",
+                &format!("http://{}/bad-deflate", addr),
+            ))
+            .expect("submit s1");
+        let s2 = session
+            .submit_request(&HttpRequestOptions::new(
+                "GET",
+                &format!("http://{}/ok-after", addr),
+            ))
+            .expect("submit s2");
+
+        let mut s1_reset: Option<u32> = None;
+        let mut s2_headers: Option<Vec<(String, String)>> = None;
+        let mut s2_body = Vec::new();
+        let mut s2_complete = false;
+
+        for _ in 0..50 {
+            let events = session
+                .drive_once()
+                .expect("drive_once must not fail on per-stream trailer decompression error");
+            for ev in events {
+                match ev {
+                    H2MuxEvent::StreamReset {
+                        stream_id,
+                        error_code,
+                    } if stream_id == s1 => {
+                        s1_reset = Some(error_code);
+                    }
+                    H2MuxEvent::Headers {
+                        stream_id,
+                        status,
+                        headers,
+                        ..
+                    } if stream_id == s2 => {
+                        assert_eq!(status, 200);
+                        s2_headers = Some(headers);
+                    }
+                    H2MuxEvent::Data { stream_id, data } if stream_id == s2 => {
+                        s2_body.extend_from_slice(&data);
+                    }
+                    H2MuxEvent::Complete { stream_id } if stream_id == s2 => {
+                        s2_complete = true;
+                    }
+                    _ => {}
+                }
+            }
+            if s1_reset.is_some() && s2_complete {
+                break;
+            }
+        }
+
+        assert_eq!(
+            s1_reset,
+            Some(0x1),
+            "stream 1 decompression finish error must emit StreamReset(0x1)"
+        );
+        assert!(s2_complete, "stream 2 must complete cleanly in same session");
+        assert_eq!(s2_body, b"stream2-ok");
+        let s2_hdrs = s2_headers.expect("stream 2 headers must be decoded");
+        assert!(
+            s2_hdrs
+                .iter()
+                .any(|(k, v)| k == "x-custom-hpack" && v == "synchronized-value"),
+            "HPACK must stay synchronized for stream 2, got {:?}",
+            s2_hdrs
+        );
+        assert!(
+            s2_hdrs
+                .iter()
+                .any(|(k, v)| k == "x-trailer-key" && v == "trailer-val"),
+            "HPACK dynamic table entry from stream 1 trailers must be usable by stream 2, got {:?}",
+            s2_hdrs
+        );
+        assert_eq!(
+            session.active_stream_count(),
+            0,
+            "both streams must be removed from active_streams"
+        );
+
+        let peer_rst = rst_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server must receive RST_STREAM for stream 1");
+        assert_eq!(peer_rst, (s1, 0x1));
 
         drop(session);
         server_thread.join().expect("server join");
