@@ -163,7 +163,14 @@ impl RawZstdStream {
                 self.finished_frame = true;
             }
             if consumed == 0 && produced == 0 && hint != 0 {
-                break;
+                self.failed = true;
+                return Err(RawZstdFeedError {
+                    code: -2,
+                    error: io::Error::new(
+                        ErrorKind::InvalidData,
+                        "zstd streaming decoder made no progress",
+                    ),
+                });
             }
         }
         while !self.finished_frame {
@@ -562,28 +569,81 @@ pub fn decompress_payload(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String
     Ok(out)
 }
 
+/// Maximum total decoded bytes allowed from a single zlib/deflate stream (64 MiB).
+const ZLIB_MAX_DECODED_BYTES: u64 = ZSTD_MAX_DECODED_BYTES;
+/// Decoded byte threshold after which the expansion ratio guard is enforced (1 MiB).
+const ZLIB_RATIO_CHECK_THRESHOLD: u64 = ZSTD_RATIO_CHECK_THRESHOLD;
+/// Maximum allowed output-to-input expansion ratio once past `ZLIB_RATIO_CHECK_THRESHOLD`.
+const ZLIB_MAX_EXPANSION_RATIO: u64 = ZSTD_MAX_EXPANSION_RATIO;
+
 /// Stateful streaming RFC 1950 (`Content-Encoding: deflate`) decoder around
 /// `flate2::Decompress::new(true)`.
 ///
 /// Unlike `flate2::write::ZlibDecoder`, this tracks `flate2::Status::StreamEnd`
 /// so truncated or mid-stream corrupted streams fail on `feed()`/`finish()`
 /// instead of silently returning `Ok` with partial data, streams output in
-/// bounded 32 KiB chunks, and latches `failed` on error (sticky failure).
+/// bounded 32 KiB chunks, enforces output/expansion decompression bomb guards,
+/// rejects trailing bytes after stream end, and latches `failed` on error
+/// (sticky failure).
 struct StreamingZlibDecoder {
     decompress: flate2::Decompress,
     fed_any_bytes: bool,
     reached_stream_end: bool,
     failed: bool,
+    total_in: u64,
+    total_out: u64,
+    max_decoded_bytes: u64,
+    ratio_check_threshold: u64,
+    max_expansion_ratio: u64,
 }
 
 impl StreamingZlibDecoder {
     fn new() -> Self {
+        Self::with_limits(
+            ZLIB_MAX_DECODED_BYTES,
+            ZLIB_RATIO_CHECK_THRESHOLD,
+            ZLIB_MAX_EXPANSION_RATIO,
+        )
+    }
+
+    fn with_limits(
+        max_decoded_bytes: u64,
+        ratio_check_threshold: u64,
+        max_expansion_ratio: u64,
+    ) -> Self {
         Self {
             decompress: flate2::Decompress::new(true),
             fed_any_bytes: false,
             reached_stream_end: false,
             failed: false,
+            total_in: 0,
+            total_out: 0,
+            max_decoded_bytes,
+            ratio_check_threshold,
+            max_expansion_ratio,
         }
+    }
+
+    fn record_progress(&mut self, consumed: usize, produced: usize) -> Result<(), String> {
+        self.total_in = self.total_in.saturating_add(consumed as u64);
+        self.total_out = self.total_out.saturating_add(produced as u64);
+        if self.total_out > self.max_decoded_bytes {
+            self.failed = true;
+            return Err(
+                "Deflate streaming decompression error: decompressed output exceeded maximum limit"
+                    .to_string(),
+            );
+        }
+        if self.total_out > self.ratio_check_threshold
+            && self.total_out > self.total_in.max(1).saturating_mul(self.max_expansion_ratio)
+        {
+            self.failed = true;
+            return Err(
+                "Deflate streaming decompression error: decompression expansion ratio exceeded limit"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     fn feed<F: FnMut(&[u8])>(&mut self, input: &[u8], mut on_output: F) -> Result<(), String> {
@@ -592,6 +652,10 @@ impl StreamingZlibDecoder {
         }
         if input.is_empty() {
             return Ok(());
+        }
+        if self.reached_stream_end {
+            self.failed = true;
+            return Err("trailing bytes after zlib stream end".to_string());
         }
         self.fed_any_bytes = true;
 
@@ -616,6 +680,8 @@ impl StreamingZlibDecoder {
             let produced = (self.decompress.total_out() - before_out) as usize;
             offset += consumed;
 
+            self.record_progress(consumed, produced)?;
+
             if produced > 0 {
                 on_output(&chunk_buf[..produced]);
             }
@@ -623,6 +689,10 @@ impl StreamingZlibDecoder {
             match status {
                 flate2::Status::StreamEnd => {
                     self.reached_stream_end = true;
+                    if offset < input.len() {
+                        self.failed = true;
+                        return Err("trailing bytes after zlib stream end".to_string());
+                    }
                     break;
                 }
                 flate2::Status::Ok | flate2::Status::BufError => {
@@ -652,6 +722,7 @@ impl StreamingZlibDecoder {
                 }
             };
             let produced = (self.decompress.total_out() - before_out) as usize;
+            self.record_progress(0, produced)?;
             if produced > 0 {
                 on_output(&chunk_buf[..produced]);
             }
@@ -694,6 +765,7 @@ impl StreamingZlibDecoder {
                 }
             };
             let produced = (self.decompress.total_out() - before_out) as usize;
+            self.record_progress(0, produced)?;
             if produced > 0 {
                 on_output(&chunk_buf[..produced]);
             }
@@ -1695,5 +1767,107 @@ mod tests {
             "truncated zstd frame must be rejected on finish"
         );
         znet_zstd_decoder_free(handle);
+    }
+
+    #[test]
+    fn test_streaming_decompress_deflate_bomb_rejected_and_sticky() {
+        use flate2::write::ZlibEncoder;
+        // 2 MiB of zeros compresses to ~2 KiB (> 900x expansion ratio, well above 100x).
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
+        let bomb = encoder.finish().unwrap();
+        assert!(bomb.len() < 4096, "expected tiny bomb, got {} bytes", bomb.len());
+
+        let mut decompressor =
+            StreamDecompressor::new("deflate").expect("create deflate decompressor");
+        let mut total_emitted = 0usize;
+        let err = decompressor
+            .feed(&bomb, |chunk| total_emitted += chunk.len())
+            .expect_err("deflate bomb must be rejected by expansion ratio guard");
+        assert!(
+            err.contains("expansion ratio"),
+            "unexpected deflate bomb error message: {}",
+            err
+        );
+        assert!(
+            total_emitted <= (ZLIB_RATIO_CHECK_THRESHOLD as usize) + 32 * 1024,
+            "bomb must be aborted near threshold, emitted {} bytes",
+            total_emitted
+        );
+
+        // Sticky failure: subsequent feed and finish must also fail.
+        let mut valid_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        valid_enc.write_all(b"hello").unwrap();
+        let valid = valid_enc.finish().unwrap();
+        assert!(
+            decompressor.feed(&valid, |_| {}).is_err(),
+            "feed after deflate bomb failure must stay failed"
+        );
+        assert!(
+            decompressor.finish(|_| {}).is_err(),
+            "finish after deflate bomb failure must stay failed"
+        );
+    }
+
+    #[test]
+    fn test_streaming_zlib_decoder_max_decoded_bytes_cap_latches_failed() {
+        use flate2::write::ZlibEncoder;
+        let payload = vec![b'A'; 128 * 1024];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut dec = StreamingZlibDecoder::with_limits(64 * 1024, 10 * 1024 * 1024, 1_000_000);
+        let err = dec
+            .feed(&compressed, |_| {})
+            .expect_err("output exceeding max_decoded_bytes must fail");
+        assert!(
+            err.contains("maximum limit"),
+            "expected maximum limit error, got: {}",
+            err
+        );
+        assert!(dec.failed);
+        assert!(dec.finish(|_| {}).is_err());
+    }
+
+    #[test]
+    fn test_streaming_zlib_decoder_trailing_bytes_rejected() {
+        use flate2::write::ZlibEncoder;
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"clean zlib payload").unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        // Case 1: trailing bytes in the same feed() chunk after StreamEnd.
+        let mut with_trailing = compressed.clone();
+        with_trailing.extend_from_slice(&[0xDE, 0xAD]);
+        let mut dec1 = StreamDecompressor::new("deflate").expect("create deflate decompressor");
+        let err1 = dec1
+            .feed(&with_trailing, |_| {})
+            .expect_err("trailing bytes in same chunk must fail");
+        assert!(
+            err1.contains("trailing bytes after zlib stream end"),
+            "unexpected error: {}",
+            err1
+        );
+        assert!(dec1.feed(&compressed, |_| {}).is_err(), "failure must be sticky");
+        assert!(dec1.finish(|_| {}).is_err(), "finish after failure must stay failed");
+
+        // Case 2: trailing bytes in a subsequent feed() call after StreamEnd.
+        let mut dec2 = StreamDecompressor::new("deflate").expect("create deflate decompressor");
+        let mut out = Vec::new();
+        dec2.feed(&compressed, |s| out.extend_from_slice(s))
+            .expect("valid zlib stream must succeed");
+        assert_eq!(out, b"clean zlib payload");
+        // Empty feed after StreamEnd is still allowed.
+        dec2.feed(&[], |_| {}).expect("empty feed after StreamEnd ok");
+        let err2 = dec2
+            .feed(&[0x01], |_| {})
+            .expect_err("non-empty feed after StreamEnd must fail");
+        assert!(
+            err2.contains("trailing bytes after zlib stream end"),
+            "unexpected error: {}",
+            err2
+        );
+        assert!(dec2.finish(|_| {}).is_err(), "finish after trailing-bytes error must fail");
     }
 }
