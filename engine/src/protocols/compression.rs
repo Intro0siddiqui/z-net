@@ -512,7 +512,7 @@ pub extern "C" fn znet_zstd_decoder_free(handle: *mut c_void) {
 
 // ----- Gzip / Deflate -------------------------------------------------------
 
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 
 #[no_mangle]
 pub extern "C" fn znet_gzip_decompress(
@@ -548,8 +548,17 @@ pub fn decompress_payload(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String
             decoder.read_to_end(&mut out).map_err(|e| format!("Gzip decode error: {}", e))?;
         }
         "deflate" => {
-            let mut decoder = ZlibDecoder::new(data);
-            decoder.read_to_end(&mut out).map_err(|e| format!("Deflate decode error: {}", e))?;
+            // `Content-Encoding: deflate` is nominally RFC 1950 (zlib-wrapped),
+            // but many servers send raw RFC 1951 deflate (wbits = -15).
+            // Detect the wrapper from the first two bytes; empty input keeps
+            // the historical zlib path (a no-op decode either way).
+            if data.len() < 2 || is_valid_zlib_header(&data[..2]) {
+                let mut decoder = ZlibDecoder::new(data);
+                decoder.read_to_end(&mut out).map_err(|e| format!("Deflate decode error: {}", e))?;
+            } else {
+                let mut decoder = DeflateDecoder::new(data);
+                decoder.read_to_end(&mut out).map_err(|e| format!("Deflate decode error: {}", e))?;
+            }
         }
         "br" => {
             let mut decoder = BrotliReader::new(data, 4096);
@@ -576,8 +585,28 @@ const ZLIB_RATIO_CHECK_THRESHOLD: u64 = ZSTD_RATIO_CHECK_THRESHOLD;
 /// Maximum allowed output-to-input expansion ratio once past `ZLIB_RATIO_CHECK_THRESHOLD`.
 const ZLIB_MAX_EXPANSION_RATIO: u64 = ZSTD_MAX_EXPANSION_RATIO;
 
-/// Stateful streaming RFC 1950 (`Content-Encoding: deflate`) decoder around
-/// `flate2::Decompress::new(true)`.
+/// Returns true when `header` (the first two stream bytes) is a valid
+/// RFC 1950 zlib header: CMF's low nibble CM == 8 (deflate) and the
+/// 16-bit CMF/FLG check value divisible by 31. A set FDICT bit still
+/// counts as a zlib header here; the zlib decoder itself then errors
+/// appropriately when it tries to read the preset dictionary.
+fn is_valid_zlib_header(header: &[u8]) -> bool {
+    if header.len() < 2 {
+        return false;
+    }
+    let cmf = header[0];
+    let flg = header[1];
+    (cmf & 0x0F) == 8 && (((cmf as u16) << 8) | flg as u16) % 31 == 0
+}
+
+/// Stateful streaming `Content-Encoding: deflate` decoder around
+/// `flate2::Decompress`.
+///
+/// The wire format is detected from the first two bytes: a valid zlib
+/// header (see [`is_valid_zlib_header`]) selects RFC 1950 zlib-wrapped
+/// mode (`Decompress::new(true)`); anything else is treated as raw
+/// RFC 1951 deflate (`Decompress::new(false)`, wbits = -15), which many
+/// servers send despite the nominal RFC 1950 definition of `deflate`.
 ///
 /// Unlike `flate2::write::ZlibDecoder`, this tracks `flate2::Status::StreamEnd`
 /// so truncated or mid-stream corrupted streams fail on `feed()`/`finish()`
@@ -585,8 +614,14 @@ const ZLIB_MAX_EXPANSION_RATIO: u64 = ZSTD_MAX_EXPANSION_RATIO;
 /// bounded 32 KiB chunks, enforces output/expansion decompression bomb guards,
 /// rejects trailing bytes after stream end, and latches `failed` on error
 /// (sticky failure).
+///
+/// The `Decompress` object is created lazily on the first `feed()` that
+/// brings the total to at least 2 bytes; a lone first byte is buffered in
+/// `pending_header` until the second byte arrives or `finish()` rejects
+/// it as truncated.
 struct StreamingZlibDecoder {
-    decompress: flate2::Decompress,
+    decompress: Option<flate2::Decompress>,
+    pending_header: Vec<u8>,
     fed_any_bytes: bool,
     reached_stream_end: bool,
     failed: bool,
@@ -612,7 +647,8 @@ impl StreamingZlibDecoder {
         max_expansion_ratio: u64,
     ) -> Self {
         Self {
-            decompress: flate2::Decompress::new(true),
+            decompress: None,
+            pending_header: Vec::new(),
             fed_any_bytes: false,
             reached_stream_end: false,
             failed: false,
@@ -659,25 +695,54 @@ impl StreamingZlibDecoder {
         }
         self.fed_any_bytes = true;
 
+        // Lazily create the decompressor once at least 2 bytes are
+        // available to detect zlib-wrapped vs raw deflate (see
+        // `is_valid_zlib_header`). A lone first byte stays buffered in
+        // `pending_header` with no output and no progress recorded;
+        // `finish()` rejects it as truncated. Once detected, the buffered
+        // bytes are fed through the decompressor like any other input.
+        let owned_pending: Vec<u8>;
+        let input_slice: &[u8] = if self.decompress.is_none() {
+            self.pending_header.extend_from_slice(input);
+            if self.pending_header.len() < 2 {
+                return Ok(());
+            }
+            let zlib_wrapped = is_valid_zlib_header(&self.pending_header[..2]);
+            self.decompress = Some(flate2::Decompress::new(zlib_wrapped));
+            owned_pending = std::mem::take(&mut self.pending_header);
+            &owned_pending
+        } else {
+            owned_pending = Vec::new();
+            input
+        };
+
         let mut offset = 0usize;
         let mut chunk_buf = [0u8; 32 * 1024];
 
-        while offset < input.len() && !self.reached_stream_end {
-            let before_in = self.decompress.total_in();
-            let before_out = self.decompress.total_out();
-            let status = match self.decompress.decompress(
-                &input[offset..],
-                &mut chunk_buf,
-                flate2::FlushDecompress::None,
-            ) {
+        while offset < input_slice.len() && !self.reached_stream_end {
+            let (status_result, consumed, produced) = {
+                let decompress = self
+                    .decompress
+                    .as_mut()
+                    .expect("decompress initialized on first feed");
+                let before_in = decompress.total_in();
+                let before_out = decompress.total_out();
+                let status_result = decompress.decompress(
+                    &input_slice[offset..],
+                    &mut chunk_buf,
+                    flate2::FlushDecompress::None,
+                );
+                let consumed = (decompress.total_in() - before_in) as usize;
+                let produced = (decompress.total_out() - before_out) as usize;
+                (status_result, consumed, produced)
+            };
+            let status = match status_result {
                 Ok(s) => s,
                 Err(e) => {
                     self.failed = true;
                     return Err(format!("Deflate streaming decompression error: {}", e));
                 }
             };
-            let consumed = (self.decompress.total_in() - before_in) as usize;
-            let produced = (self.decompress.total_out() - before_out) as usize;
             offset += consumed;
 
             self.record_progress(consumed, produced)?;
@@ -689,7 +754,7 @@ impl StreamingZlibDecoder {
             match status {
                 flate2::Status::StreamEnd => {
                     self.reached_stream_end = true;
-                    if offset < input.len() {
+                    if offset < input_slice.len() {
                         self.failed = true;
                         return Err("trailing bytes after zlib stream end".to_string());
                     }
@@ -709,19 +774,27 @@ impl StreamingZlibDecoder {
 
         // Drain any remaining buffered decompressed bytes for the fed input.
         while !self.reached_stream_end {
-            let before_out = self.decompress.total_out();
-            let status = match self.decompress.decompress(
-                &[],
-                &mut chunk_buf,
-                flate2::FlushDecompress::None,
-            ) {
+            let (status_result, produced) = {
+                let decompress = self
+                    .decompress
+                    .as_mut()
+                    .expect("decompress initialized on first feed");
+                let before_out = decompress.total_out();
+                let status_result = decompress.decompress(
+                    &[],
+                    &mut chunk_buf,
+                    flate2::FlushDecompress::None,
+                );
+                let produced = (decompress.total_out() - before_out) as usize;
+                (status_result, produced)
+            };
+            let status = match status_result {
                 Ok(s) => s,
                 Err(e) => {
                     self.failed = true;
                     return Err(format!("Deflate streaming decompression error: {}", e));
                 }
             };
-            let produced = (self.decompress.total_out() - before_out) as usize;
             self.record_progress(0, produced)?;
             if produced > 0 {
                 on_output(&chunk_buf[..produced]);
@@ -749,22 +822,36 @@ impl StreamingZlibDecoder {
         if !self.fed_any_bytes {
             return Ok(());
         }
+        if self.decompress.is_none() {
+            // Fewer than 2 bytes were ever fed (buffered in
+            // `pending_header`): not a complete stream of either format.
+            self.failed = true;
+            return Err("Deflate finish error: truncated or incomplete stream".to_string());
+        }
 
         let mut chunk_buf = [0u8; 32 * 1024];
         while !self.reached_stream_end {
-            let before_out = self.decompress.total_out();
-            let status = match self.decompress.decompress(
-                &[],
-                &mut chunk_buf,
-                flate2::FlushDecompress::Finish,
-            ) {
+            let (status_result, produced) = {
+                let decompress = self
+                    .decompress
+                    .as_mut()
+                    .expect("decompress initialized on first feed");
+                let before_out = decompress.total_out();
+                let status_result = decompress.decompress(
+                    &[],
+                    &mut chunk_buf,
+                    flate2::FlushDecompress::Finish,
+                );
+                let produced = (decompress.total_out() - before_out) as usize;
+                (status_result, produced)
+            };
+            let status = match status_result {
                 Ok(s) => s,
                 Err(e) => {
                     self.failed = true;
                     return Err(format!("Deflate finish error: {}", e));
                 }
             };
-            let produced = (self.decompress.total_out() - before_out) as usize;
             self.record_progress(0, produced)?;
             if produced > 0 {
                 on_output(&chunk_buf[..produced]);
@@ -1869,5 +1956,175 @@ mod tests {
             err2
         );
         assert!(dec2.finish(|_| {}).is_err(), "finish after trailing-bytes error must fail");
+    }
+
+    #[test]
+    fn test_decompress_payload_raw_deflate() {
+        use flate2::write::DeflateEncoder;
+        let original = b"Raw RFC 1951 deflate payload for decompress_payload! ".repeat(20);
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&original).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let decompressed = decompress_payload("deflate", &compressed)
+            .expect("raw deflate payload must decode");
+        assert_eq!(decompressed, original);
+    }
+
+    #[test]
+    fn test_streaming_decompress_raw_deflate_chunks() {
+        use flate2::write::DeflateEncoder;
+        let original = b"Chunked progressive streaming raw deflate test payload! ".repeat(40);
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&original).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(
+            !is_valid_zlib_header(&compressed[..2]),
+            "test fixture must actually be raw (non-zlib) deflate"
+        );
+
+        // Split inside the first 2 bytes: 1-byte first feed, 1-byte second
+        // feed, then the remainder in odd-sized chunks. Format detection
+        // must wait for the second byte.
+        let mut decompressor =
+            StreamDecompressor::new("deflate").expect("create deflate decompressor");
+        let mut output = Vec::new();
+        decompressor
+            .feed(&compressed[..1], |chunk| output.extend_from_slice(chunk))
+            .expect("feed first raw byte");
+        decompressor
+            .feed(&compressed[1..2], |chunk| output.extend_from_slice(chunk))
+            .expect("feed second raw byte");
+        for chunk in compressed[2..].chunks(13) {
+            decompressor
+                .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                .expect("feed raw deflate chunk");
+        }
+        decompressor
+            .finish(|decompressed| output.extend_from_slice(decompressed))
+            .expect("finish raw deflate decompressor");
+        assert_eq!(output, original);
+
+        // Byte-at-a-time feeding of the whole raw stream.
+        let mut decompressor =
+            StreamDecompressor::new("deflate").expect("create deflate decompressor");
+        let mut output = Vec::new();
+        for chunk in compressed.chunks(1) {
+            decompressor
+                .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                .expect("feed raw deflate byte");
+        }
+        decompressor
+            .finish(|decompressed| output.extend_from_slice(decompressed))
+            .expect("finish byte-fed raw deflate decompressor");
+        assert_eq!(output, original);
+    }
+
+    #[test]
+    fn test_streaming_decompress_raw_deflate_empty_stream_ok() {
+        use flate2::write::DeflateEncoder;
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"").unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut decompressor =
+            StreamDecompressor::new("deflate").expect("create deflate decompressor");
+        let mut output = Vec::new();
+        for chunk in compressed.chunks(1) {
+            decompressor
+                .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                .expect("feed empty raw deflate byte");
+        }
+        decompressor
+            .finish(|decompressed| output.extend_from_slice(decompressed))
+            .expect("finish empty raw deflate stream");
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn test_streaming_decompress_raw_deflate_truncated_finish_fails() {
+        use flate2::write::DeflateEncoder;
+        let mut original = Vec::with_capacity(4096);
+        let mut x: u32 = 0x9E37_79B9;
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            original.push((x & 0xFF) as u8);
+        }
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&original).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() > 250);
+
+        for &cut in &[12usize, 200, compressed.len() - 1] {
+            let truncated = &compressed[..cut];
+            let mut decompressor =
+                StreamDecompressor::new("deflate").expect("create deflate decompressor");
+            let mut output = Vec::new();
+            for chunk in truncated.chunks(13) {
+                decompressor
+                    .feed(chunk, |decompressed| output.extend_from_slice(decompressed))
+                    .expect("feed truncated raw deflate chunk");
+            }
+            let err = decompressor
+                .finish(|decompressed| output.extend_from_slice(decompressed))
+                .expect_err("truncated raw deflate stream must fail finish");
+            assert!(
+                err.contains("truncated or incomplete stream"),
+                "expected truncated error for cut={}, got: {}",
+                cut,
+                err
+            );
+        }
+
+        // Fewer than 2 bytes total: buffered for format detection, then
+        // rejected as truncated on finish.
+        let mut decompressor =
+            StreamDecompressor::new("deflate").expect("create deflate decompressor");
+        decompressor
+            .feed(&compressed[..1], |_| {})
+            .expect("single raw byte feed must buffer without error");
+        let err = decompressor
+            .finish(|_| {})
+            .expect_err("single raw byte must fail finish as truncated");
+        assert!(
+            err.contains("truncated or incomplete stream"),
+            "expected truncated error for 1-byte stream, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_streaming_decompress_raw_deflate_corrupt_fails() {
+        use flate2::write::DeflateEncoder;
+        let original = b"Corruptible raw deflate payload for failure test! ".repeat(40);
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&original).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let assert_stream_fails = |bytes: &[u8], label: &str| {
+            let mut decompressor =
+                StreamDecompressor::new("deflate").expect("create deflate decompressor");
+            let mut output = Vec::new();
+            let failed_in_feed = decompressor
+                .feed(bytes, |chunk| output.extend_from_slice(chunk))
+                .is_err();
+            let failed = failed_in_feed
+                || decompressor
+                    .finish(|chunk| output.extend_from_slice(chunk))
+                    .is_err();
+            assert!(failed, "corrupt raw deflate ({}) must fail feed or finish", label);
+        };
+
+        // Reserved block type (BTYPE=11) forced into the first block header.
+        let mut corrupted = compressed.clone();
+        corrupted[0] |= 0b110;
+        assert_stream_fails(&corrupted, "reserved BTYPE");
+
+        // Garbage that is not a deflate stream at all (0xFF => BFINAL=1,
+        // BTYPE=11 reserved), also raw-detected (CM != 8).
+        let garbage = b"\xff\x00\xfe\x01\xde\xad\xbe\xef\x13\x37\xca\xfe\xba\xbe\x42\x99".repeat(8);
+        assert_stream_fails(&garbage, "garbage bytes");
     }
 }
