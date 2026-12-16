@@ -105,8 +105,32 @@ impl Http1ResponseParser {
                                 if name.eq_ignore_ascii_case("transfer-encoding") && val.to_ascii_lowercase().contains("chunked") {
                                     is_chunked = true;
                                 } else if name.eq_ignore_ascii_case("content-length") {
-                                    if let Ok(len) = val.parse::<usize>() {
-                                        content_length = Some(len);
+                                    // RFC 9110 §8.6: a Content-Length value may be a
+                                    // comma-separated list, and repeated headers are
+                                    // equivalent to one list. Every value must parse
+                                    // strictly and all values must agree; conflicting
+                                    // or invalid values are a smuggling risk, so reject
+                                    // instead of silently overwriting/ignoring.
+                                    for part in val.split(',') {
+                                        let part = part.trim();
+                                        // RFC 9110 §8.6 grammar is 1*DIGIT: reject
+                                        // empty, signed ("+5"), and any other
+                                        // non-digit form even if usize parsing
+                                        // would accept it.
+                                        if part.is_empty()
+                                            || !part.bytes().all(|b| b.is_ascii_digit())
+                                        {
+                                            return Err("Invalid Content-Length header");
+                                        }
+                                        let len: usize = part
+                                            .parse()
+                                            .map_err(|_| "Invalid Content-Length header")?;
+                                        match content_length {
+                                            Some(prev) if prev != len => {
+                                                return Err("Conflicting Content-Length headers");
+                                            }
+                                            _ => content_length = Some(len),
+                                        }
                                     }
                                 } else if name.eq_ignore_ascii_case("connection") {
                                     if val.eq_ignore_ascii_case("close") {
@@ -644,6 +668,66 @@ mod tests {
         assert!(matches!(ev2[0], Http1FeedResult::HeadersParsed { status_code: 200, .. }));
         assert_eq!(ev2[1], Http1FeedResult::BodyData(b"ok".to_vec()));
         assert_eq!(ev2[2], Http1FeedResult::Complete { keep_alive: true });
+    }
+
+    #[test]
+    fn test_conflicting_content_length_rejected() {
+        // Two headers with different values.
+        let mut parser = Http1ResponseParser::new();
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!";
+        assert_eq!(parser.feed(raw), Err("Conflicting Content-Length headers"));
+
+        // Comma-separated list with different values in one header.
+        let mut parser = Http1ResponseParser::new();
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello!";
+        assert_eq!(parser.feed(raw), Err("Conflicting Content-Length headers"));
+
+        // Conflict across a list and a separate header.
+        let mut parser = Http1ResponseParser::new();
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\nContent-Length: 6\r\n\r\nhello!";
+        assert_eq!(parser.feed(raw), Err("Conflicting Content-Length headers"));
+    }
+
+    #[test]
+    fn test_identical_duplicate_content_length_accepted() {
+        // Comma-separated identical values.
+        let mut parser = Http1ResponseParser::new();
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello";
+        let events = parser.feed(raw).expect("identical list CL must parse");
+        assert!(matches!(events[0], Http1FeedResult::HeadersParsed { content_length: Some(5), .. }));
+
+        // Two headers with identical values.
+        let mut parser = Http1ResponseParser::new();
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
+        let events = parser.feed(raw).expect("identical duplicate CL must parse");
+        assert!(matches!(events[0], Http1FeedResult::HeadersParsed { content_length: Some(5), .. }));
+        assert_eq!(events[1], Http1FeedResult::BodyData(b"hello".to_vec()));
+
+        // List plus header, all identical (with surrounding whitespace).
+        let mut parser = Http1ResponseParser::new();
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5 , 5\r\nContent-Length: 5\r\n\r\nhello";
+        let events = parser.feed(raw).expect("identical mixed CL must parse");
+        assert!(matches!(events[0], Http1FeedResult::HeadersParsed { content_length: Some(5), .. }));
+    }
+
+    #[test]
+    fn test_invalid_content_length_rejected() {
+        for raw in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, x\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5,\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5.5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello",
+        ] {
+            let mut parser = Http1ResponseParser::new();
+            assert_eq!(
+                parser.feed(raw),
+                Err("Invalid Content-Length header"),
+                "input: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 
     #[test]
