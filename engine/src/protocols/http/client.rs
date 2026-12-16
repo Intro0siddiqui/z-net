@@ -12,6 +12,28 @@ fn truncate_path(path: &str) -> String {
     path.chars().take(48).collect()
 }
 
+/// Request-target for the HTTP/1.1 request line. Plain-HTTP requests sent
+/// through an HTTP proxy use absolute-form (RFC 9112 §3.2.2); everything
+/// else uses origin-form. The authority omits the port when it is the
+/// scheme default.
+fn http_request_target(
+    path_and_query: &str,
+    host: &str,
+    port: u16,
+    is_tls: bool,
+    via_http_proxy: bool,
+) -> String {
+    if via_http_proxy && !is_tls {
+        format!(
+            "http://{}{}",
+            host_authority(host, port, false),
+            path_and_query
+        )
+    } else {
+        path_and_query.to_string()
+    }
+}
+
 struct PerfTelemetry {
     method: String,
     host: String,
@@ -57,7 +79,7 @@ use url::Url;
 
 use super::alt_svc::AltSvcRegistry;
 use super::cookie_jar::CookieJar;
-use super::h1::{Http1FeedResult, Http1RequestBuilder, Http1ResponseParser};
+use super::h1::{host_authority, Http1FeedResult, Http1RequestBuilder, Http1ResponseParser};
 use super::pool::{ConnectionPool, PoolKey};
 use crate::protocols::compression::{decompress_payload, StreamDecompressor};
 use crate::protocols::dns::{DnsResolver, DnsResolverConfig};
@@ -1400,13 +1422,18 @@ impl HttpClientEngine {
                 }
                 ProxyScheme::Http => {
                     let mut s = Self::connect_tcp(&self.dns_resolver, &proxy_rule.host, proxy_rule.port, options.timeout, &mut perf.dns_ms, &mut tcp_ms)?;
-                    let tunnel_start = Instant::now();
-                    let tunnel_res = establish_http_connect_tunnel(&mut s, &host, port);
-                    tcp_ms += tunnel_start.elapsed().as_secs_f64() * 1000.0;
-                    tunnel_res.map_err(|e| {
-                        perf.tcp_tls_ms = tcp_ms;
-                        format!("HTTP CONNECT tunnel failed: {}", e)
-                    })?;
+                    // Plain http:// requests are forwarded by the proxy in
+                    // absolute-form (RFC 9112 §3.2.2); only TLS traffic needs
+                    // a CONNECT tunnel.
+                    if is_tls {
+                        let tunnel_start = Instant::now();
+                        let tunnel_res = establish_http_connect_tunnel(&mut s, &host, port);
+                        tcp_ms += tunnel_start.elapsed().as_secs_f64() * 1000.0;
+                        tunnel_res.map_err(|e| {
+                            perf.tcp_tls_ms = tcp_ms;
+                            format!("HTTP CONNECT tunnel failed: {}", e)
+                        })?;
+                    }
                     s
                 }
                 ProxyScheme::Socks5 => {
@@ -1471,8 +1498,16 @@ impl HttpClientEngine {
         };
 
         // 2. Format Request
+        // Plain-HTTP over an HTTP proxy uses absolute-form in the request line.
+        let request_target = http_request_target(
+            &path_and_query,
+            &host,
+            port,
+            is_tls,
+            proxy_rule.scheme == ProxyScheme::Http,
+        );
 
-        let mut req_builder = Http1RequestBuilder::new(&options.method, &path_and_query);
+        let mut req_builder = Http1RequestBuilder::new(&options.method, &request_target);
         let mut has_range_header = false;
         let mut has_accept_encoding = false;
 
@@ -1872,6 +1907,46 @@ mod tests {
         assert_eq!(opts.url, "https://example.com:8443/submit");
         assert_eq!(opts.headers.len(), 1);
         assert_eq!(opts.body, Some(b"test".to_vec()));
+    }
+
+    #[test]
+    fn test_http_request_target_absolute_form_only_for_plain_http_proxy() {
+        // Plain http:// via an HTTP proxy: absolute-form, port only when non-default.
+        assert_eq!(
+            http_request_target("/index.html", "example.com", 80, false, true),
+            "http://example.com/index.html"
+        );
+        assert_eq!(
+            http_request_target("/a?b=c", "127.0.0.1", 8080, false, true),
+            "http://127.0.0.1:8080/a?b=c"
+        );
+        assert_eq!(
+            http_request_target("/", "[::1]", 8080, false, true),
+            "http://[::1]:8080/"
+        );
+        // https:// via a proxy stays origin-form (sent inside the CONNECT tunnel).
+        assert_eq!(
+            http_request_target("/x", "example.com", 443, true, true),
+            "/x"
+        );
+        // Direct connections and SOCKS tunnels keep origin-form.
+        assert_eq!(
+            http_request_target("/x", "example.com", 80, false, false),
+            "/x"
+        );
+
+        // The full request line carries the absolute-form target.
+        let wire = Http1RequestBuilder::new(
+            "GET",
+            &http_request_target("/path", "127.0.0.1", 8080, false, true),
+        )
+        .serialize("127.0.0.1", 8080, false, true);
+        assert!(
+            String::from_utf8(wire)
+                .unwrap()
+                .starts_with("GET http://127.0.0.1:8080/path HTTP/1.1\r\n"),
+            "absolute-form request line expected"
+        );
     }
 
     #[test]
@@ -2335,7 +2410,7 @@ mod tests {
     }
 
     #[test]
-    fn test_http_client_proxy_tunneling_http_connect() {
+    fn test_http_client_proxy_plain_http_absolute_form() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
         let proxy_port = listener.local_addr().unwrap().port();
 
@@ -2344,15 +2419,15 @@ mod tests {
                 let mut buf = [0u8; 1024];
                 let n = stream.read(&mut buf).unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(req.starts_with("CONNECT mock.origin:80 HTTP/1.1"));
-
-                // Send 200 Connection established
-                stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
-
-                // Read forwarded HTTP request
-                let n = stream.read(&mut buf).unwrap();
-                let inner_req = String::from_utf8_lossy(&buf[..n]);
-                assert!(inner_req.starts_with("GET /proxied HTTP/1.1"));
+                // Plain http:// must NOT CONNECT: the proxy gets the
+                // absolute-form request line directly (RFC 9112 §3.2.2),
+                // with the default port omitted from the authority.
+                assert!(
+                    req.starts_with("GET http://mock.origin/proxied HTTP/1.1\r\n"),
+                    "plain-http proxy request must use absolute-form, got: {}",
+                    req
+                );
+                assert!(req.contains("Host: mock.origin\r\n"), "got: {}", req);
 
                 // Return response
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nPROXIED").unwrap();
