@@ -529,13 +529,8 @@ impl Http3Client {
                                 && status != 206
                                 && !is_no_body_response;
                             if should_decompress {
-                                if let Some((_, enc)) = headers_vec
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                                {
-                                    if let Some(dec) = StreamDecompressor::new(enc) {
-                                        decompressor = Some(dec);
-                                    }
+                                if let Some(dec) = StreamDecompressor::new_for_headers(&headers_vec) {
+                                    decompressor = Some(dec);
                                 }
                             }
                             if decompressor.is_some() {

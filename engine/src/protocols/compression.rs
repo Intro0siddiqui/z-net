@@ -539,10 +539,65 @@ pub extern "C" fn znet_gzip_decompress(
     }
 }
 
+/// Collect every `Content-Encoding` header value from a header list, in
+/// wire order. Callers must use this (instead of `find` on the first
+/// header) so chained encodings sent as multiple headers are not lost.
+pub fn content_encoding_header_values<'a>(headers: &'a [(String, String)]) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// Parse `Content-Encoding` header values into a normalized token list in
+/// listed order: each value is split on `,`, trimmed, lowercased, and
+/// empty tokens are dropped. Example: `["deflate", "gzip, br"]` parses to
+/// `["deflate", "gzip", "br"]` (deflate applied first, br last/outermost).
+pub fn parse_content_encoding_list<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for value in values {
+        for token in value.split(',') {
+            let token = token.trim().to_ascii_lowercase();
+            if !token.is_empty() {
+                tokens.push(token);
+            }
+        }
+    }
+    tokens
+}
+
 /// Helper function to decompress bytes based on Content-Encoding header.
+///
+/// `encoding` may be a comma-separated list (`"deflate, gzip"`): tokens
+/// are decoded in reverse order of listing, because the last-listed
+/// encoding was applied last (outermost) and must be removed first.
 pub fn decompress_payload(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    let listed = parse_content_encoding_list([encoding]);
+    if listed.is_empty() {
+        return Ok(data.to_vec());
+    }
+    let mut current = data.to_vec();
+    for token in listed.iter().rev() {
+        current = decompress_one(token, &current)?;
+    }
+    Ok(current)
+}
+
+/// Decompress bytes encoded with all given `Content-Encoding` header
+/// values (each may itself be comma-separated), in reverse listing order.
+pub fn decompress_payload_for_values(values: &[&str], data: &[u8]) -> Result<Vec<u8>, String> {
+    let listed = parse_content_encoding_list(values.iter().copied());
+    let mut current = data.to_vec();
+    for token in listed.iter().rev() {
+        current = decompress_one(token, &current)?;
+    }
+    Ok(current)
+}
+
+fn decompress_one(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    match encoding.to_ascii_lowercase().as_str() {
+    match encoding {
         "gzip" | "x-gzip" => {
             let mut decoder = GzDecoder::new(data);
             decoder.read_to_end(&mut out).map_err(|e| format!("Gzip decode error: {}", e))?;
@@ -815,7 +870,7 @@ impl StreamingZlibDecoder {
         Ok(())
     }
 
-    fn finish<F: FnMut(&[u8])>(mut self, mut on_output: F) -> Result<(), String> {
+    fn finish<F: FnMut(&[u8])>(&mut self, mut on_output: F) -> Result<(), String> {
         if self.failed {
             return Err("Deflate finish error: decoder in failed state".to_string());
         }
@@ -885,104 +940,191 @@ enum StreamDecompressorInner {
     Zstd(RawZstdStream),
 }
 
-/// Progressive streaming decompressor supporting gzip, deflate, br, and zstd.
-pub struct StreamDecompressor {
+fn feed_chain_stage<F: FnMut(&[u8])>(
+    inner: &mut StreamDecompressorInner,
+    chunk: &[u8],
+    mut on_output: F,
+) -> Result<(), String> {
+    match inner {
+        StreamDecompressorInner::Gzip(d) => {
+            d.write_all(chunk).map_err(|e| format!("Gzip streaming decompression error: {}", e))?;
+            let buf = d.get_mut();
+            if !buf.is_empty() {
+                on_output(buf);
+                buf.clear();
+            }
+        }
+        StreamDecompressorInner::Deflate(d) => {
+            d.feed(chunk, &mut on_output)?;
+        }
+        StreamDecompressorInner::Brotli(d) => {
+            d.write_all(chunk).map_err(|e| format!("Brotli streaming decompression error: {}", e))?;
+            let buf = d.get_mut();
+            if !buf.is_empty() {
+                on_output(buf);
+                buf.clear();
+            }
+        }
+        StreamDecompressorInner::Zstd(d) => {
+            d.feed_streaming(chunk, &mut on_output).map_err(|e| {
+                if e.code == -3 {
+                    format!("Zstd flush error: {}", e.error)
+                } else {
+                    format!("Zstd streaming decompression error: {}", e.error)
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Feed `chunk` through a non-empty stage chain, forwarding each stage's
+/// output chunks straight into the next stage so streaming granularity
+/// (bounded chunk sizes, bomb guards) is preserved end to end.
+fn feed_pipeline<F: FnMut(&[u8])>(
+    stages: &mut [StreamDecompressorInner],
+    chunk: &[u8],
+    on_output: &mut F,
+) -> Result<(), String> {
+    let (first, rest) = stages.split_first_mut().expect("stage chain is non-empty");
+    if rest.is_empty() {
+        return feed_chain_stage(first, chunk, on_output);
+    }
+    let mut downstream_err: Option<String> = None;
+    feed_chain_stage(first, chunk, |out| {
+        if downstream_err.is_none() {
+            if let Err(e) = feed_pipeline(rest, out, on_output) {
+                downstream_err = Some(e);
+            }
+        }
+    })?;
+    match downstream_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Finish one stage, streaming any final output through `on_output` and
+/// returning any remaining buffered bytes (gzip/brotli) to be fed into
+/// the next stage (or emitted) by the caller.
+fn finish_chain_stage<F: FnMut(&[u8])>(
     inner: StreamDecompressorInner,
+    mut on_output: F,
+) -> Result<Vec<u8>, String> {
+    match inner {
+        StreamDecompressorInner::Gzip(d) => {
+            d.finish().map_err(|e| format!("Gzip finish error: {}", e))
+        }
+        StreamDecompressorInner::Deflate(mut d) => {
+            d.finish(&mut on_output)?;
+            Ok(Vec::new())
+        }
+        StreamDecompressorInner::Brotli(mut d) => {
+            let _ = d.close();
+            d.into_inner().map_err(|_| "Brotli close/finish error".to_string())
+        }
+        StreamDecompressorInner::Zstd(d) => {
+            // Truncated (fed bytes but no complete frame) and sticky
+            // decode failures must error here instead of silently
+            // accepting the partial output. The outer fed_any_bytes
+            // guard in `StreamDecompressor::finish` already covers the
+            // never-fed empty case.
+            d.finish()
+                .map_err(|e| format!("Zstd finish error: {}", e))?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Progressive streaming decompressor supporting gzip, deflate, br, and zstd.
+///
+/// Chained `Content-Encoding` values (e.g. `deflate, gzip` or repeated
+/// `Content-Encoding` headers) are decoded as a pipeline in reverse order
+/// of listing: the last-listed (outermost) encoding is removed first.
+pub struct StreamDecompressor {
+    /// Decode stages in decode order (outermost encoding first).
+    stages: Vec<StreamDecompressorInner>,
     fed_any_bytes: bool,
 }
 
 impl StreamDecompressor {
-    /// Create a decompressor instance for the given encoding string.
+    /// Create a decompressor for a single `Content-Encoding` value, which
+    /// may itself be a comma-separated chain (e.g. `"gzip, gzip"`).
+    /// Returns `None` for `identity`/empty or unsupported encodings,
+    /// preserving the historical single-encoding behavior.
     pub fn new(encoding: &str) -> Option<Self> {
-        let inner = match encoding.trim().to_ascii_lowercase().as_str() {
-            "gzip" | "x-gzip" => {
-                StreamDecompressorInner::Gzip(flate2::write::MultiGzDecoder::new(Vec::new()))
-            }
-            "deflate" => {
-                StreamDecompressorInner::Deflate(StreamingZlibDecoder::new())
-            }
-            "br" => {
-                StreamDecompressorInner::Brotli(brotli::DecompressorWriter::new(Vec::new(), 4096))
-            }
-            "zstd" => StreamDecompressorInner::Zstd(RawZstdStream::new()?),
-            _ => return None,
-        };
+        Self::new_chain(&[encoding])
+    }
+
+    /// Create a chained decompressor from every `Content-Encoding` header
+    /// value, in listed order. Each value may be comma-separated;
+    /// `identity` tokens are no-ops and are skipped. Returns `None` when
+    /// no real decoding stage remains or any token is unsupported.
+    pub fn new_chain(values: &[&str]) -> Option<Self> {
+        let listed = parse_content_encoding_list(values.iter().copied());
+        let mut stages = Vec::new();
+        // Last-listed encoding was applied last, so decode it first.
+        for token in listed.iter().rev() {
+            let stage = match token.as_str() {
+                "identity" => continue,
+                "gzip" | "x-gzip" => {
+                    StreamDecompressorInner::Gzip(flate2::write::MultiGzDecoder::new(Vec::new()))
+                }
+                "deflate" => StreamDecompressorInner::Deflate(StreamingZlibDecoder::new()),
+                "br" => {
+                    StreamDecompressorInner::Brotli(brotli::DecompressorWriter::new(Vec::new(), 4096))
+                }
+                "zstd" => StreamDecompressorInner::Zstd(RawZstdStream::new()?),
+                _ => return None,
+            };
+            stages.push(stage);
+        }
+        if stages.is_empty() {
+            return None;
+        }
         Some(Self {
-            inner,
+            stages,
             fed_any_bytes: false,
         })
     }
 
-    /// Feed a compressed chunk into the decompressor, invoking `on_output` with any decompressed bytes.
+    /// Create a chained decompressor from all `Content-Encoding` headers
+    /// in a response header list.
+    pub fn new_for_headers(headers: &[(String, String)]) -> Option<Self> {
+        Self::new_chain(&content_encoding_header_values(headers))
+    }
+
+    /// Feed a compressed chunk through every decode stage in order,
+    /// invoking `on_output` with any fully decompressed bytes.
     pub fn feed<F: FnMut(&[u8])>(&mut self, chunk: &[u8], mut on_output: F) -> Result<(), String> {
         if chunk.is_empty() {
             return Ok(());
         }
         self.fed_any_bytes = true;
-        match &mut self.inner {
-            StreamDecompressorInner::Gzip(d) => {
-                d.write_all(chunk).map_err(|e| format!("Gzip streaming decompression error: {}", e))?;
-                let buf = d.get_mut();
-                if !buf.is_empty() {
-                    on_output(buf);
-                    buf.clear();
-                }
-            }
-            StreamDecompressorInner::Deflate(d) => {
-                d.feed(chunk, &mut on_output)?;
-            }
-            StreamDecompressorInner::Brotli(d) => {
-                d.write_all(chunk).map_err(|e| format!("Brotli streaming decompression error: {}", e))?;
-                let buf = d.get_mut();
-                if !buf.is_empty() {
-                    on_output(buf);
-                    buf.clear();
-                }
-            }
-            StreamDecompressorInner::Zstd(d) => {
-                d.feed_streaming(chunk, &mut on_output).map_err(|e| {
-                    if e.code == -3 {
-                        format!("Zstd flush error: {}", e.error)
-                    } else {
-                        format!("Zstd streaming decompression error: {}", e.error)
-                    }
-                })?;
-            }
-        }
-        Ok(())
+        feed_pipeline(&mut self.stages, chunk, &mut on_output)
     }
 
-    /// Complete decompression, flushing any remaining buffered bytes.
+    /// Complete decompression, flushing each stage into the next in
+    /// decode order. Any stage failure fails the whole body.
     /// Returns `Ok(())` cleanly when no bytes were ever fed (e.g. 0-byte `200 OK`
     /// responses carrying a `Content-Encoding` header across H1/H2/H3).
     pub fn finish<F: FnMut(&[u8])>(self, mut on_output: F) -> Result<(), String> {
         if !self.fed_any_bytes {
             return Ok(());
         }
-        let remaining = match self.inner {
-            StreamDecompressorInner::Gzip(d) => {
-                d.finish().map_err(|e| format!("Gzip finish error: {}", e))?
+        let mut pending: Vec<u8> = Vec::new();
+        for mut stage in self.stages {
+            if !pending.is_empty() {
+                let to_feed = std::mem::take(&mut pending);
+                let mut mid = Vec::new();
+                feed_chain_stage(&mut stage, &to_feed, |out| mid.extend_from_slice(out))?;
+                pending = mid;
             }
-            StreamDecompressorInner::Deflate(d) => {
-                d.finish(&mut on_output)?;
-                Vec::new()
-            }
-            StreamDecompressorInner::Brotli(mut d) => {
-                let _ = d.close();
-                d.into_inner().map_err(|_| "Brotli close/finish error".to_string())?
-            }
-            StreamDecompressorInner::Zstd(d) => {
-                // Truncated (fed bytes but no complete frame) and sticky
-                // decode failures must error here instead of silently
-                // accepting the partial output. The outer fed_any_bytes
-                // guard above already covers the never-fed empty case.
-                d.finish()
-                    .map_err(|e| format!("Zstd finish error: {}", e))?;
-                Vec::new()
-            }
-        };
-        if !remaining.is_empty() {
-            on_output(&remaining);
+            let flushed = finish_chain_stage(stage, |out| pending.extend_from_slice(out))?;
+            pending.extend_from_slice(&flushed);
+        }
+        if !pending.is_empty() {
+            on_output(&pending);
         }
         Ok(())
     }
@@ -1011,6 +1153,119 @@ mod tests {
         let original = b"Plain uncompressed text";
         let out = decompress_payload("identity", original).unwrap();
         assert_eq!(out, original);
+    }
+
+    fn gzip_encode(data: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn zlib_encode(data: &[u8]) -> Vec<u8> {
+        use flate2::write::ZlibEncoder;
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn test_decompress_double_gzip_chain_exact() {
+        let original = b"double gzip chained payload ".repeat(30);
+        // Applied gzip first, then gzip again (outer).
+        let body = gzip_encode(&gzip_encode(&original));
+        assert_eq!(decompress_payload("gzip, gzip", &body).unwrap(), original);
+        assert_eq!(
+            decompress_payload_for_values(&["gzip", "gzip"], &body).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn test_decompress_deflate_then_gzip_chain_exact() {
+        let original = b"deflate-then-gzip chained payload ".repeat(30);
+        // Applied deflate first, then gzip (outer).
+        let body = gzip_encode(&zlib_encode(&original));
+        assert_eq!(decompress_payload("deflate, gzip", &body).unwrap(), original);
+    }
+
+    #[test]
+    fn test_streaming_chained_deflate_then_gzip_exact() {
+        let original = b"streaming deflate,gzip chain payload ".repeat(30);
+        let body = gzip_encode(&zlib_encode(&original));
+
+        // Comma-separated single value.
+        let mut dec = StreamDecompressor::new("deflate, gzip").expect("chain dec");
+        let mut out = Vec::new();
+        for chunk in body.chunks(7) {
+            dec.feed(chunk, |b| out.extend_from_slice(b)).expect("feed chain");
+        }
+        dec.finish(|b| out.extend_from_slice(b)).expect("finish chain");
+        assert_eq!(out, original);
+
+        // Two separate header values must produce the same pipeline.
+        let mut dec = StreamDecompressor::new_chain(&["deflate", "gzip"]).expect("chain dec");
+        let mut out = Vec::new();
+        for chunk in body.chunks(11) {
+            dec.feed(chunk, |b| out.extend_from_slice(b)).expect("feed chain");
+        }
+        dec.finish(|b| out.extend_from_slice(b)).expect("finish chain");
+        assert_eq!(out, original);
+    }
+
+    #[test]
+    fn test_streaming_double_gzip_via_headers_exact() {
+        let original = b"two gzip headers payload ".repeat(30);
+        let body = gzip_encode(&gzip_encode(&original));
+        let headers = vec![
+            ("content-encoding".to_string(), "gzip".to_string()),
+            ("Content-Encoding".to_string(), "gzip".to_string()),
+        ];
+        let mut dec = StreamDecompressor::new_for_headers(&headers).expect("header chain dec");
+        let mut out = Vec::new();
+        for chunk in body.chunks(9) {
+            dec.feed(chunk, |b| out.extend_from_slice(b)).expect("feed chain");
+        }
+        dec.finish(|b| out.extend_from_slice(b)).expect("finish chain");
+        assert_eq!(out, original);
+    }
+
+    #[test]
+    fn test_chained_identity_noop_and_unknown() {
+        let original = b"identity chain payload ".repeat(10);
+        let body = gzip_encode(&original);
+        // identity applied first (noop), gzip outer.
+        assert_eq!(decompress_payload("identity, gzip", &body).unwrap(), original);
+        assert!(StreamDecompressor::new("identity").is_none());
+        assert!(StreamDecompressor::new("gzip, bogus").is_none());
+        assert!(decompress_payload("gzip, bogus", &body).is_err());
+    }
+
+    #[test]
+    fn test_chained_corrupt_outer_layer_errors() {
+        let original = b"corrupt outer payload ".repeat(30);
+        let mut body = gzip_encode(&gzip_encode(&original));
+        // Flip a byte in the outer gzip CRC trailer (last 8 bytes are
+        // CRC32 + ISIZE), so the outer stage must fail.
+        let n = body.len();
+        body[n - 8] ^= 0xFF;
+
+        assert!(decompress_payload("gzip, gzip", &body).is_err());
+
+        let mut dec = StreamDecompressor::new("gzip, gzip").expect("chain dec");
+        let mut out = Vec::new();
+        let mut failed = false;
+        for chunk in body.chunks(13) {
+            if dec.feed(chunk, |b| out.extend_from_slice(b)).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        if !failed {
+            assert!(
+                dec.finish(|b| out.extend_from_slice(b)).is_err(),
+                "corrupt outer gzip layer must fail streaming finish"
+            );
+        }
     }
 
     #[test]

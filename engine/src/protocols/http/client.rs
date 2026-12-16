@@ -1664,11 +1664,12 @@ impl HttpClientEngine {
 
                                 let mut is_decompressing = false;
                                 if should_decompress {
-                                    if let Some((_, enc)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-encoding")) {
-                                        if let Some(dec) = StreamDecompressor::new(enc) {
-                                            decompressor = Some(dec);
-                                            is_decompressing = true;
-                                        }
+                                    // Collect ALL Content-Encoding headers (and
+                                    // comma-separated tokens within them) and
+                                    // pipeline the decoders in reverse order.
+                                    if let Some(dec) = StreamDecompressor::new_for_headers(&headers) {
+                                        decompressor = Some(dec);
+                                        is_decompressing = true;
                                     }
                                 }
 

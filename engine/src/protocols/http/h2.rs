@@ -627,13 +627,8 @@ impl<S: Read + Write> H2Session<S> {
                             && !is_no_body_response;
 
                         if should_decompress {
-                            if let Some((_, enc)) = headers_vec
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                            {
-                                if let Some(dec) = StreamDecompressor::new(enc) {
-                                    st.decompressor = Some(dec);
-                                }
+                            if let Some(dec) = StreamDecompressor::new_for_headers(&headers_vec) {
+                                st.decompressor = Some(dec);
                             }
                         }
 
