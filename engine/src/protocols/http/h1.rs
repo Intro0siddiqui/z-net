@@ -369,6 +369,19 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
+/// Format an authority for the `Host` header (and absolute-form request
+/// targets): bare `host` when `port` is the scheme default (80 for http,
+/// 443 for https), otherwise `host:port`. IPv6 hosts must already be
+/// bracketed, as `Url::host_str` returns them.
+pub fn host_authority(host: &str, port: u16, is_tls: bool) -> String {
+    let default_port = if is_tls { 443 } else { 80 };
+    if port == default_port {
+        host.to_string()
+    } else {
+        format!("{}:{}", host, port)
+    }
+}
+
 /// Builds an HTTP/1.1 wire-formatted request with strict insertion-order header preservation.
 pub struct Http1RequestBuilder<'a> {
     method: &'a str,
@@ -399,7 +412,8 @@ impl<'a> Http1RequestBuilder<'a> {
     }
 
     /// Serialize into the HTTP/1.1 wire protocol buffer, preserving outgoing header order.
-    pub fn serialize(mut self, host: &str, keep_alive: bool) -> Vec<u8> {
+    /// The Host header carries `host:port` whenever `port` is not the default for the scheme.
+    pub fn serialize(mut self, host: &str, port: u16, is_tls: bool, keep_alive: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(512);
 
         // 1. Request Line
@@ -411,7 +425,7 @@ impl<'a> Http1RequestBuilder<'a> {
         // 2. Host Header (RFC 7230 mandatory)
         if !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
             out.extend_from_slice(b"Host: ");
-            out.extend_from_slice(host.as_bytes());
+            out.extend_from_slice(host_authority(host, port, is_tls).as_bytes());
             out.extend_from_slice(b"\r\n");
         }
 
@@ -459,7 +473,7 @@ mod tests {
     fn test_serialize_get_request() {
         let req = Http1RequestBuilder::new("GET", "/index.html")
             .header("User-Agent", "Zawra/1.0")
-            .serialize("example.com", true);
+            .serialize("example.com", 80, false, true);
 
         let req_str = String::from_utf8(req).unwrap();
         assert!(req_str.starts_with("GET /index.html HTTP/1.1\r\n"));
@@ -467,6 +481,47 @@ mod tests {
         assert!(req_str.contains("Connection: keep-alive\r\n"));
         assert!(req_str.contains("User-Agent: Zawra/1.0\r\n"));
         assert!(req_str.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn test_serialize_host_includes_non_default_port() {
+        let host_of = |req: Vec<u8>| {
+            String::from_utf8(req)
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("Host: "))
+                .unwrap()
+                .to_string()
+        };
+
+        // IPv4 with a non-default http port.
+        assert_eq!(
+            host_of(Http1RequestBuilder::new("GET", "/").serialize("127.0.0.1", 8080, false, true)),
+            "Host: 127.0.0.1:8080"
+        );
+        // Default http/https ports stay bare.
+        assert_eq!(
+            host_of(Http1RequestBuilder::new("GET", "/").serialize("example.com", 80, false, true)),
+            "Host: example.com"
+        );
+        assert_eq!(
+            host_of(Http1RequestBuilder::new("GET", "/").serialize("example.com", 443, true, true)),
+            "Host: example.com"
+        );
+        // Non-default https port is kept.
+        assert_eq!(
+            host_of(Http1RequestBuilder::new("GET", "/").serialize("example.com", 8443, true, true)),
+            "Host: example.com:8443"
+        );
+        // Bracketed IPv6 literal keeps its brackets before the port.
+        assert_eq!(
+            host_of(Http1RequestBuilder::new("GET", "/").serialize("[::1]", 8080, false, true)),
+            "Host: [::1]:8080"
+        );
+        assert_eq!(
+            host_of(Http1RequestBuilder::new("GET", "/").serialize("[::1]", 80, false, true)),
+            "Host: [::1]"
+        );
     }
 
     #[test]
@@ -479,7 +534,7 @@ mod tests {
             .header("User-Agent", "Mozilla/5.0")
             .header("Accept", "text/html,*/*;q=0.8")
             .header("Accept-Language", "en-US,en;q=0.9")
-            .serialize("example.com", true);
+            .serialize("example.com", 80, false, true);
 
         let req_str = String::from_utf8(req).unwrap();
         let expected = concat!(
@@ -502,7 +557,7 @@ mod tests {
         let req = Http1RequestBuilder::new("POST", "/api/submit")
             .header("Content-Type", "application/json")
             .body(payload)
-            .serialize("api.example.com", false);
+            .serialize("api.example.com", 443, true, false);
 
         let req_str = String::from_utf8(req).unwrap();
         assert!(req_str.starts_with("POST /api/submit HTTP/1.1\r\n"));

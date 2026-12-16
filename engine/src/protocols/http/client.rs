@@ -1541,7 +1541,7 @@ impl HttpClientEngine {
             req_builder = req_builder.body(b);
         }
 
-        let wire_req = req_builder.serialize(&host, true);
+        let wire_req = req_builder.serialize(&host, port, is_tls, true);
 
         // 3. Send Request
         let req_ready_at = Instant::now();
