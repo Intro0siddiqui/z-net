@@ -277,7 +277,13 @@ impl HttpClientEngine {
             cookie_jar: Arc::new(CookieJar::new()),
             manage_cookies: std::sync::atomic::AtomicBool::new(true),
             proxy_config: Some(ProxyConfig::from_env()),
-            alt_svc_registry: Arc::new(AltSvcRegistry::new()),
+            alt_svc_registry: {
+                let registry = AltSvcRegistry::new();
+                if let Some(path) = AltSvcRegistry::default_persist_path() {
+                    registry.set_persist_path(path);
+                }
+                Arc::new(registry)
+            },
             dns_resolver,
         }
     }
