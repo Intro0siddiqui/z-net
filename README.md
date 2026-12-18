@@ -1,198 +1,74 @@
-# z-net 🚀
+# z-net
 
-A next-generation, high-performance networking framework designed for modern browsers and applications. Built with cutting-edge technologies (Zig, Rust) for enterprise-grade performance, security, and reliability.
+A hybrid **Zig + Rust** networking stack designed for modern browsers and high-performance applications.
 
-## ⚡ Key Features
+## Architecture
 
-- **Modern Protocols**: HTTP/1.1, HTTP/2, HTTP/3, QUIC with 0-RTT
-- **High Performance**: <3ms HTTP/3, <5ms HTTP/2, >90% cache hit rate
-- **Enterprise Security**: TLS 1.3, Certificate Transparency, Privacy DNS, Policy Engine (SOP/CORS/CSP)
-- **Real-time Monitoring**: Interactive dashboards, performance budgets
-- **Web API Integration**: Event Loop, Service Workers, WebSockets
-- **Advanced Storage**: BrowserDB integration (localStorage, IndexedDB, Cache API)
-- **Zig Engineering Rules**: Adherence to Unified I/O and OS-Agnosticism ("1 API, 3 Fast Code Paths")
-- **Production Ready**: Zero-downtime deployment, automated recovery
+z-net pairs a **Rust sans-I/O + `compio-driver` network engine** (`engine/`) with **Zig modules and C-ABI bindings** (`src/`):
 
-## 📦 Module Overview
+### Rust Network Engine (`engine/`, crate `z-net-engine`)
+- **Async I/O**: Single-threaded proactor built on `compio-driver` (`io-uring` + `polling` on Linux, `polling` on other platforms) and `compio-buf`.
+- **TLS 1.3**: Powered by **BoringSSL** (`boring` crate + `webpki-roots`), with session resumption and configurable TLS fingerprint profiles.
+- **HTTP/1.1, HTTP/2 & HTTP/3/QUIC**:
+  - HTTP/1.1 (`httparse`, `http`) with connection pooling, cookie jar, caching, and Alt-Svc.
+  - HTTP/2 (`h2-sans-io`, `fluke-hpack`).
+  - QUIC & HTTP/3 (`quiche` with `boringssl-boring-crate`).
+- **Protocols & Transport**: WebSocket (including H3 WebSocket), WebTransport, HTTP 103 Early Hints, Fetch client, and DNS (UDP, DoH, DoT, DoH3, hosts, cache).
+- **Compression, Proxies & Auth**: Zstd, Brotli, and deflate/gzip (`zstd`, `brotli`, `flate2`); HTTP and SOCKS proxies (`socks`); optional NTLM/Kerberos authentication via the `enterprise-auth` Cargo feature (`libgssapi` / `sspi`).
+- **Security & Observability**: OCSP handling, privacy DNS (DoH3/DoT), and monitoring hooks.
+- **C ABI**: Builds as `libz_net_engine.a` (`staticlib` + `rlib`) for Zig FFI integration.
 
-| Module | Purpose | Language | Lines |
-|--------|---------|----------|-------|
-| **z_socket** | Raw TCP/UDP I/O foundation | Zig | 257 |
-| **z_tls** | TLS 1.3 with mbedTLS | Zig | 211 |
-| **z_dns** | Multi-protocol DNS resolution | Zig | 441 |
-| **z_http** | HTTP/1.1 + HTTP/2 engine | Zig | 616 |
-| **z_quic** | QUIC transport protocol | Zig | 612 |
-| **z_http3** | HTTP/3 over QUIC | Zig | 726 |
-| **z_cache** | BrowserDB caching | Zig | 650 |
-| **z_pipeline** | Async orchestration | Rust | 774 |
-| **z_fetch** | Public API interface | Zig | 534 |
-| **z_security** | Enterprise security suite | Zig | 3,323 |
-| **z_monitoring** | Observability platform | Zig | 3,087 |
-| **z_performance** | Performance optimization | Zig | 738 |
-| **z_prioritization**| HTTP/2 prioritization | Zig | 778 |
-| **z_early_hints** | HTTP 103 Early Hints | Zig | 787 |
-| **z_event_loop** | Web API Event Loop | Zig | 2,319 |
-| **z_policy** | Browser Policy Engine | Zig | 2,783 |
-| **z_storage** | Browser Storage Bridge | Zig | 3,000 |
-| **z_websocket** | WebSocket Implementation | Zig | 2,054 |
-| **z_service_worker**| Service Worker Foundation | Zig | 5,462 |
+### Zig Layer (`src/`, built via `build.zig`)
+- **Core & FFI**: `root.zig` (exports the `znet` static library), `comptime_safety.zig`, `z_body_ring.zig`, `z_network_bridge.zig`, and `z_socket`.
+- **Protocol & Transport Wrappers**: `z_tls` (FFI bridge to `engine/`), `z_quic`, `z_http3`, `z_webtransport`, `z_websocket`, `z_compression`, and `z_proxy` (including PAC support).
+- **Policy, Config & Operations**: `z_policy` (SOP/CORS/CSP tests and rules), `z_config`, `z_health`, and `z_monitoring`.
+- **Additional Modules in `src/`**: `z_http`, `z_dns`, `z_fetch`, `z_cache`, `z_early_hints`, `z_prioritization`, `z_performance`, `z_security`, and `z_pipeline`.
 
-**Total Source Lines**: ~34,000+
+## Prerequisites
 
-## 🚀 Quick Start
+- **Zig**: `0.16.0`
+- **Rust**: Toolchain supporting `rust-version = "1.99"` (see `engine/Cargo.toml`)
+- **Native build tools**: C/C++ toolchain and CMake/Perl required to compile BoringSSL and `quiche`
+- **Optional (`enterprise-auth` feature)**: `libkrb5-dev` on Linux (macOS ships GSSAPI; Windows uses SSPI)
 
-### Prerequisites
-- Zig 0.12+
-- Rust (latest)
-- Build system for your platform
+## Build & Test
 
-### Basic Usage (Zig)
-
-```zig
-const std = @import("std");
-const znet = @import("znet");
-
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    try znet.init(allocator);
-    defer znet.deinit();
-    
-    var fetch = try znet.Fetch.init(allocator);
-    defer fetch.deinit();
-    
-    var options = znet.FetchOptions.init(allocator);
-    defer options.deinit();
-    try options.headers.put("User-Agent", "MyApp/1.0");
-    
-    const response = try fetch.get("https://example.com", options);
-    defer response.deinit();
-
-    if (response.status == 200) {
-        std.log.info("Status: {d}", .{response.status});
-        if (response.body) |body| {
-            std.log.info("Response: {s}", .{body});
-        }
-    }
-}
-```
-
-## 📚 Documentation Structure
-
-| Document | Purpose | Target Audience |
-|----------|---------|-----------------|
-| [**QUICKSTART.md**](QUICKSTART.md) | Get started in 5 minutes | New developers |
-| [**DEVELOPER_GUIDE.md**](DEVELOPER_GUIDE.md) | Complete development guide | Contributors |
-| [**API_REFERENCE.md**](API_REFERENCE.md) | Complete API documentation | API users |
-| [**ARCHITECTURE.md**](ARCHITECTURE.md) | System architecture deep-dive | Advanced users |
-| [**DEPLOYMENT.md**](DEPLOYMENT.md) | Production deployment guide | DevOps engineers |
-| [**TESTING.md**](TESTING.md) | Testing framework & examples | QA engineers |
-
-## 🏗️ Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    z_fetch Public API                   │ (Zig)
-├─────────────────────────────────────────────────────────┤
-│    z_service_worker  │  z_websocket  │  z_event_loop    │ (Zig)
-├─────────────────────────────────────────────────────────┤
-│    z_policy (SOP/CORS) │  z_storage (IDB/Cache)         │ (Zig)
-├─────────────────────────────────────────────────────────┤
-│         z_http3 (QUIC)       │      z_early_hints       │ (Zig)
-├─────────────────────────────────────────────────────────┤
-│    z_prioritization (H2)     │   z_performance (Opt)    │ (Zig)
-├─────────────────────────────────────────────────────────┤
-│                 z_pipeline Executor                     │ (Rust)
-├─────────────────────────────────────────────────────────┤
-│    z_cache (BrowserDB)       │   z_http (H1/H2)         │ (Zig)
-├─────────────────────────────────────────────────────────┤
-│    z_tls (TLS 1.3)           │   z_dns (DoH/DoT)        │ (Zig)
-├─────────────────────────────────────────────────────────┤
-│                 z_socket (TCP/UDP I/O)                  │ (Zig)
-└─────────────────────────────────────────────────────────┘
-```
-
-## 🔧 Build & Install
+### Build
 
 ```bash
-# Clone repository
-git clone <repository-url>
-cd z-net
+# Build the Rust network engine static library (engine/target/release/libz_net_engine.a)
+cd engine && cargo build --release --lib && cd ..
 
-# Build all modules
+# Build the Zig static library (libznet)
 zig build
 
-# Run tests
-zig build test
-
-# Run benchmarks
-zig build benchmark
+# Build Zig with Rust engine FFI linked
+zig build -Dznet-link-rust=true
 ```
 
-## 📊 Performance Benchmarks
+### Run Tests
 
-- **DNS Resolution**: <50ms (cached), <200ms (DoH)
-- **TLS Handshake**: <100ms (session resumption)
-- **HTTP/1.1 Request**: <10ms per request
-- **HTTP/2 Request**: <5ms per request  
-- **HTTP/3 Request**: <3ms per request
-- **Cache Hit Rate**: >80% for static resources
-- **Connection Reuse**: >90% (intelligent coalescing)
+```bash
+# Run all Zig module tests
+zig build test --summary all
 
-## 🛡️ Security Features
+# Run all Rust engine tests
+cd engine && cargo test
+```
 
-- **TLS 1.3** with session resumption and 0-RTT
-- **Policy Engine**: Full implementation of Same-Origin Policy, CORS, and CSP
-- **Certificate Transparency** validation (RFC 6962)
-- **OCSP Stapling** with response caching
-- **HSTS Preload** mechanism
-- **Privacy DNS** (DoH3, DoT, ECH)
+See [TESTING.md](TESTING.md) for full details on test targets and optional features.
 
-## 🧪 Testing
+## Documentation
 
-- **Protocol Compliance**: RFC validation for all protocols
-- **Performance Testing**: Regression detection and benchmarking
-- **Security Validation**: SOP/CORS/CSP bypass testing
-- **Cross-Platform**: Linux, macOS, Windows compatibility
-- **Load Testing**: Stress testing with concurrent connections
+| Document | Description |
+|----------|-------------|
+| [TESTING.md](TESTING.md) | Zig and Rust test commands and suite layout |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System architecture overview |
+| [API_REFERENCE.md](API_REFERENCE.md) | API reference |
+| [QUICKSTART.md](QUICKSTART.md) | Quick start guide |
+| [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md) | Contributor guide |
+| [DEPLOYMENT.md](DEPLOYMENT.md) | Deployment guide |
 
-## 🚀 Deployment
+## License
 
-- **Zero-Downtime**: Rolling, canary, blue-green deployments
-- **Health Monitoring**: Real-time health checks and alerts
-- **Backup & Recovery**: Automated backup with point-in-time recovery
-- **Configuration Management**: Drift detection and validation
-- **Performance Tuning**: Automated optimization recommendations
-
-## 📈 Monitoring & Observability
-
-- **Real-time Dashboards**: Interactive web interfaces
-- **Performance Metrics**: DNS, TCP, TLS, HTTP timing APIs
-- **Resource Monitoring**: Memory, CPU, network usage tracking
-- **Alerting**: Configurable thresholds and escalation
-
-## 🤝 Contributing
-
-1. Fork the repository
-2. Create feature branch: `git checkout -b feature/amazing-feature`
-3. Run tests: `zig build test`
-4. Commit changes: `git commit -m 'Add amazing feature'`
-5. Push to branch: `git push origin feature/amazing-feature`
-6. Open Pull Request
-
-## 📄 License
-
-MIT License - see [LICENSE](LICENSE) file for details.
-
-## 🆘 Support
-
-- **Documentation**: Start with [QUICKSTART.md](QUICKSTART.md)
-- **Issues**: Use GitHub Issues for bugs and feature requests
-- **Discussions**: GitHub Discussions for questions and ideas
-
----
-
-**Built with ❤️ for the modern web**  
-*Performance • Security • Reliability*
+MIT License
