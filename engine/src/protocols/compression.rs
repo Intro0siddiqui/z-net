@@ -7,6 +7,8 @@
 
 use std::ffi::{c_int, c_uchar, c_void};
 use std::io::{self, ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use brotli::Decompressor as BrotliReader;
 use zstd::stream::Decoder as ZstdReaderInner;
@@ -23,6 +25,8 @@ const ZSTD_MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 const ZSTD_RATIO_CHECK_THRESHOLD: u64 = 1024 * 1024;
 /// Maximum allowed output-to-input expansion ratio once past `ZSTD_RATIO_CHECK_THRESHOLD`.
 const ZSTD_MAX_EXPANSION_RATIO: u64 = 100;
+/// Maximum number of stacked (non-identity) Content-Encoding layers allowed in a pipeline.
+pub const MAX_ENCODING_CHAIN_DEPTH: usize = 5;
 
 struct ZstdDecoderState {
     stream: RawZstdStream,
@@ -116,7 +120,21 @@ impl RawZstdStream {
 
     /// Stream decoded output directly into `on_output` in bounded 32 KiB chunks
     /// without buffering the entire decompressed frame in memory.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn feed_streaming<F: FnMut(&[u8])>(
+        &mut self,
+        input: &[u8],
+        mut on_output: F,
+    ) -> Result<(), RawZstdFeedError> {
+        self.feed_streaming_fallible(input, |chunk| {
+            on_output(chunk);
+            Ok(())
+        })
+    }
+
+    /// Stream decoded output into a fallible sink, aborting immediately if the
+    /// downstream sink returns an error.
+    fn feed_streaming_fallible<F: FnMut(&[u8]) -> Result<(), String>>(
         &mut self,
         input: &[u8],
         mut on_output: F,
@@ -157,7 +175,13 @@ impl RawZstdStream {
             let produced = dst.as_slice().len();
             self.record_progress(consumed, produced)?;
             if produced > 0 {
-                on_output(dst.as_slice());
+                if let Err(e) = on_output(dst.as_slice()) {
+                    self.failed = true;
+                    return Err(RawZstdFeedError {
+                        code: -2,
+                        error: io::Error::new(ErrorKind::InvalidData, e),
+                    });
+                }
             }
             if hint == 0 {
                 self.finished_frame = true;
@@ -186,7 +210,13 @@ impl RawZstdStream {
             let produced = dst.as_slice().len();
             self.record_progress(0, produced)?;
             if produced > 0 {
-                on_output(dst.as_slice());
+                if let Err(e) = on_output(dst.as_slice()) {
+                    self.failed = true;
+                    return Err(RawZstdFeedError {
+                        code: -2,
+                        error: io::Error::new(ErrorKind::InvalidData, e),
+                    });
+                }
             }
             if hint == 0 {
                 self.finished_frame = true;
@@ -249,7 +279,14 @@ impl RawZstdStream {
                 self.finished_frame = true;
             }
             if consumed == 0 && produced == 0 && hint != 0 {
-                break;
+                self.failed = true;
+                return Err(RawZstdFeedError {
+                    code: -2,
+                    error: io::Error::new(
+                        ErrorKind::InvalidData,
+                        "zstd streaming decoder made no progress",
+                    ),
+                });
             }
         }
 
@@ -573,21 +610,26 @@ pub fn parse_content_encoding_list<'a>(values: impl IntoIterator<Item = &'a str>
 /// are decoded in reverse order of listing, because the last-listed
 /// encoding was applied last (outermost) and must be removed first.
 pub fn decompress_payload(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    let listed = parse_content_encoding_list([encoding]);
-    if listed.is_empty() {
-        return Ok(data.to_vec());
-    }
-    let mut current = data.to_vec();
-    for token in listed.iter().rev() {
-        current = decompress_one(token, &current)?;
-    }
-    Ok(current)
+    decompress_payload_for_values(&[encoding], data)
 }
 
 /// Decompress bytes encoded with all given `Content-Encoding` header
 /// values (each may itself be comma-separated), in reverse listing order.
 pub fn decompress_payload_for_values(values: &[&str], data: &[u8]) -> Result<Vec<u8>, String> {
     let listed = parse_content_encoding_list(values.iter().copied());
+    let non_identity_depth = listed
+        .iter()
+        .filter(|t| !matches!(t.as_str(), "identity" | ""))
+        .count();
+    if non_identity_depth > MAX_ENCODING_CHAIN_DEPTH {
+        return Err(format!(
+            "Content-Encoding chain depth {} exceeds maximum of {}",
+            non_identity_depth, MAX_ENCODING_CHAIN_DEPTH
+        ));
+    }
+    if listed.is_empty() {
+        return Ok(data.to_vec());
+    }
     let mut current = data.to_vec();
     for token in listed.iter().rev() {
         current = decompress_one(token, &current)?;
@@ -651,7 +693,7 @@ fn is_valid_zlib_header(header: &[u8]) -> bool {
     }
     let cmf = header[0];
     let flg = header[1];
-    (cmf & 0x0F) == 8 && (((cmf as u16) << 8) | flg as u16) % 31 == 0
+    (cmf & 0x0F) == 8 && (cmf >> 4) <= 7 && (((cmf as u16) << 8) | flg as u16) % 31 == 0
 }
 
 /// Stateful streaming `Content-Encoding: deflate` decoder around
@@ -737,7 +779,19 @@ impl StreamingZlibDecoder {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn feed<F: FnMut(&[u8])>(&mut self, input: &[u8], mut on_output: F) -> Result<(), String> {
+        self.feed_fallible(input, |chunk| {
+            on_output(chunk);
+            Ok(())
+        })
+    }
+
+    fn feed_fallible<F: FnMut(&[u8]) -> Result<(), String>>(
+        &mut self,
+        input: &[u8],
+        mut on_output: F,
+    ) -> Result<(), String> {
         if self.failed {
             return Err("Deflate streaming decompression error: decoder in failed state".to_string());
         }
@@ -803,7 +857,10 @@ impl StreamingZlibDecoder {
             self.record_progress(consumed, produced)?;
 
             if produced > 0 {
-                on_output(&chunk_buf[..produced]);
+                if let Err(e) = on_output(&chunk_buf[..produced]) {
+                    self.failed = true;
+                    return Err(e);
+                }
             }
 
             match status {
@@ -852,7 +909,10 @@ impl StreamingZlibDecoder {
             };
             self.record_progress(0, produced)?;
             if produced > 0 {
-                on_output(&chunk_buf[..produced]);
+                if let Err(e) = on_output(&chunk_buf[..produced]) {
+                    self.failed = true;
+                    return Err(e);
+                }
             }
             match status {
                 flate2::Status::StreamEnd => {
@@ -870,7 +930,18 @@ impl StreamingZlibDecoder {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn finish<F: FnMut(&[u8])>(&mut self, mut on_output: F) -> Result<(), String> {
+        self.finish_fallible(|chunk| {
+            on_output(chunk);
+            Ok(())
+        })
+    }
+
+    fn finish_fallible<F: FnMut(&[u8]) -> Result<(), String>>(
+        &mut self,
+        mut on_output: F,
+    ) -> Result<(), String> {
         if self.failed {
             return Err("Deflate finish error: decoder in failed state".to_string());
         }
@@ -909,7 +980,10 @@ impl StreamingZlibDecoder {
             };
             self.record_progress(0, produced)?;
             if produced > 0 {
-                on_output(&chunk_buf[..produced]);
+                if let Err(e) = on_output(&chunk_buf[..produced]) {
+                    self.failed = true;
+                    return Err(e);
+                }
             }
             match status {
                 flate2::Status::StreamEnd => {
@@ -933,55 +1007,164 @@ impl StreamingZlibDecoder {
     }
 }
 
+/// Shared cumulative bomb guard enforced across the entire `StreamDecompressor`
+/// pipeline (all stages combined, including `gzip` and `br`).
+struct PipelineBudget {
+    total_in: AtomicU64,
+    total_out: AtomicU64,
+    failed: AtomicBool,
+    max_decoded_bytes: u64,
+    ratio_check_threshold: u64,
+    max_expansion_ratio: u64,
+}
+
+impl PipelineBudget {
+    fn new(max_decoded_bytes: u64, ratio_check_threshold: u64, max_expansion_ratio: u64) -> Self {
+        Self {
+            total_in: AtomicU64::new(0),
+            total_out: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            max_decoded_bytes,
+            ratio_check_threshold,
+            max_expansion_ratio,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
+    fn record_input(&self, n: usize) {
+        let prev = self.total_in.load(Ordering::Relaxed);
+        self.total_in
+            .store(prev.saturating_add(n as u64), Ordering::Relaxed);
+    }
+
+    fn check_output_bytes(&self, out_bytes: u64) -> Result<(), &'static str> {
+        if self.is_failed() {
+            return Err("decompressor in failed state");
+        }
+        if out_bytes > self.max_decoded_bytes {
+            self.mark_failed();
+            return Err("decompressed output exceeded maximum limit");
+        }
+        let total_in = self.total_in.load(Ordering::Relaxed);
+        if out_bytes > self.ratio_check_threshold
+            && out_bytes > total_in.max(1).saturating_mul(self.max_expansion_ratio)
+        {
+            self.mark_failed();
+            return Err("decompression expansion ratio exceeded limit");
+        }
+        Ok(())
+    }
+
+    fn record_final_output(&self, n: usize) -> Result<(), String> {
+        let next_out = self
+            .total_out
+            .load(Ordering::Relaxed)
+            .saturating_add(n as u64);
+        self.total_out.store(next_out, Ordering::Relaxed);
+        self.check_output_bytes(next_out)
+            .map_err(|msg| format!("Decompression bomb guard triggered: {}", msg))
+    }
+}
+
+/// Bounded `io::Write` sink for `flate2::write::MultiGzDecoder` and
+/// `brotli::DecompressorWriter` that checks the pipeline's cumulative bomb cap
+/// on every write call so bombs abort immediately instead of exhausting memory.
+struct GuardedWriter {
+    buf: Vec<u8>,
+    stage_out: u64,
+    budget: Arc<PipelineBudget>,
+}
+
+impl GuardedWriter {
+    fn new(budget: Arc<PipelineBudget>) -> Self {
+        Self {
+            buf: Vec::new(),
+            stage_out: 0,
+            budget,
+        }
+    }
+}
+
+impl Write for GuardedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.stage_out = self.stage_out.saturating_add(data.len() as u64);
+        if let Err(msg) = self.budget.check_output_bytes(self.stage_out) {
+            return Err(io::Error::new(ErrorKind::InvalidData, msg));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 enum StreamDecompressorInner {
-    Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
+    Gzip(flate2::write::MultiGzDecoder<GuardedWriter>),
     Deflate(StreamingZlibDecoder),
-    Brotli(brotli::DecompressorWriter<Vec<u8>>),
+    Brotli(brotli::DecompressorWriter<GuardedWriter>),
     Zstd(RawZstdStream),
 }
 
-fn feed_chain_stage<F: FnMut(&[u8])>(
+fn feed_chain_stage<F: FnMut(&[u8]) -> Result<(), String>>(
     inner: &mut StreamDecompressorInner,
     chunk: &[u8],
     mut on_output: F,
 ) -> Result<(), String> {
     match inner {
         StreamDecompressorInner::Gzip(d) => {
-            d.write_all(chunk).map_err(|e| format!("Gzip streaming decompression error: {}", e))?;
-            let buf = d.get_mut();
-            if !buf.is_empty() {
-                on_output(buf);
-                buf.clear();
+            for sub in chunk.chunks(4096) {
+                d.write_all(sub)
+                    .map_err(|e| format!("Gzip streaming decompression error: {}", e))?;
+                let buf = &mut d.get_mut().buf;
+                if !buf.is_empty() {
+                    let res = on_output(buf);
+                    buf.clear();
+                    res?;
+                }
             }
         }
         StreamDecompressorInner::Deflate(d) => {
-            d.feed(chunk, &mut on_output)?;
+            d.feed_fallible(chunk, &mut on_output)?;
         }
         StreamDecompressorInner::Brotli(d) => {
-            d.write_all(chunk).map_err(|e| format!("Brotli streaming decompression error: {}", e))?;
-            let buf = d.get_mut();
-            if !buf.is_empty() {
-                on_output(buf);
-                buf.clear();
+            for sub in chunk.chunks(4096) {
+                d.write_all(sub)
+                    .map_err(|e| format!("Brotli streaming decompression error: {}", e))?;
+                let buf = &mut d.get_mut().buf;
+                if !buf.is_empty() {
+                    let res = on_output(buf);
+                    buf.clear();
+                    res?;
+                }
             }
         }
         StreamDecompressorInner::Zstd(d) => {
-            d.feed_streaming(chunk, &mut on_output).map_err(|e| {
-                if e.code == -3 {
-                    format!("Zstd flush error: {}", e.error)
-                } else {
-                    format!("Zstd streaming decompression error: {}", e.error)
-                }
-            })?;
+            d.feed_streaming_fallible(chunk, &mut on_output)
+                .map_err(|e| {
+                    if e.code == -3 {
+                        format!("Zstd flush error: {}", e.error)
+                    } else {
+                        format!("Zstd streaming decompression error: {}", e.error)
+                    }
+                })?;
         }
     }
     Ok(())
 }
 
 /// Feed `chunk` through a non-empty stage chain, forwarding each stage's
-/// output chunks straight into the next stage so streaming granularity
-/// (bounded chunk sizes, bomb guards) is preserved end to end.
-fn feed_pipeline<F: FnMut(&[u8])>(
+/// output chunks straight into the next stage and aborting upstream immediately
+/// if any downstream stage or bomb guard returns an error.
+fn feed_pipeline<F: FnMut(&[u8]) -> Result<(), String>>(
     stages: &mut [StreamDecompressorInner],
     chunk: &[u8],
     on_output: &mut F,
@@ -990,38 +1173,35 @@ fn feed_pipeline<F: FnMut(&[u8])>(
     if rest.is_empty() {
         return feed_chain_stage(first, chunk, on_output);
     }
-    let mut downstream_err: Option<String> = None;
-    feed_chain_stage(first, chunk, |out| {
-        if downstream_err.is_none() {
-            if let Err(e) = feed_pipeline(rest, out, on_output) {
-                downstream_err = Some(e);
-            }
-        }
-    })?;
-    match downstream_err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    feed_chain_stage(first, chunk, &mut |out: &[u8]| feed_pipeline(rest, out, on_output))
 }
 
-/// Finish one stage, streaming any final output through `on_output` and
-/// returning any remaining buffered bytes (gzip/brotli) to be fed into
-/// the next stage (or emitted) by the caller.
-fn finish_chain_stage<F: FnMut(&[u8])>(
+/// Finish one stage, streaming any final output directly into `on_output`.
+fn finish_chain_stage<F: FnMut(&[u8]) -> Result<(), String>>(
     inner: StreamDecompressorInner,
     mut on_output: F,
-) -> Result<Vec<u8>, String> {
+) -> Result<(), String> {
     match inner {
         StreamDecompressorInner::Gzip(d) => {
-            d.finish().map_err(|e| format!("Gzip finish error: {}", e))
+            let writer = d.finish().map_err(|e| format!("Gzip finish error: {}", e))?;
+            for sub in writer.buf.chunks(32 * 1024) {
+                on_output(sub)?;
+            }
+            Ok(())
         }
-        StreamDecompressorInner::Deflate(mut d) => {
-            d.finish(&mut on_output)?;
-            Ok(Vec::new())
-        }
+        StreamDecompressorInner::Deflate(mut d) => d.finish_fallible(&mut on_output),
         StreamDecompressorInner::Brotli(mut d) => {
-            let _ = d.close();
-            d.into_inner().map_err(|_| "Brotli close/finish error".to_string())
+            d.flush()
+                .map_err(|e| format!("Brotli flush error: {}", e))?;
+            d.close()
+                .map_err(|e| format!("Brotli close/finish error: {}", e))?;
+            let writer = d
+                .into_inner()
+                .map_err(|_| "Brotli close/finish error".to_string())?;
+            for sub in writer.buf.chunks(32 * 1024) {
+                on_output(sub)?;
+            }
+            Ok(())
         }
         StreamDecompressorInner::Zstd(d) => {
             // Truncated (fed bytes but no complete frame) and sticky
@@ -1030,10 +1210,27 @@ fn finish_chain_stage<F: FnMut(&[u8])>(
             // guard in `StreamDecompressor::finish` already covers the
             // never-fed empty case.
             d.finish()
-                .map_err(|e| format!("Zstd finish error: {}", e))?;
-            Ok(Vec::new())
+                .map_err(|e| format!("Zstd finish error: {}", e))
         }
     }
+}
+
+/// Finish all stages in decode order, streaming each stage's flushed output
+/// directly through downstream stages without collecting unbounded intermediate
+/// buffers.
+fn finish_pipeline<F: FnMut(&[u8]) -> Result<(), String>>(
+    mut stages: Vec<StreamDecompressorInner>,
+    on_output: &mut F,
+) -> Result<(), String> {
+    if stages.is_empty() {
+        return Ok(());
+    }
+    let first = stages.remove(0);
+    if stages.is_empty() {
+        return finish_chain_stage(first, on_output);
+    }
+    finish_chain_stage(first, &mut |out: &[u8]| feed_pipeline(&mut stages, out, on_output))?;
+    finish_pipeline(stages, on_output)
 }
 
 /// Progressive streaming decompressor supporting gzip, deflate, br, and zstd.
@@ -1044,14 +1241,15 @@ fn finish_chain_stage<F: FnMut(&[u8])>(
 pub struct StreamDecompressor {
     /// Decode stages in decode order (outermost encoding first).
     stages: Vec<StreamDecompressorInner>,
+    budget: Arc<PipelineBudget>,
     fed_any_bytes: bool,
 }
 
 impl StreamDecompressor {
     /// Create a decompressor for a single `Content-Encoding` value, which
     /// may itself be a comma-separated chain (e.g. `"gzip, gzip"`).
-    /// Returns `None` for `identity`/empty or unsupported encodings,
-    /// preserving the historical single-encoding behavior.
+    /// Returns `None` for `identity`/empty, unsupported encodings, or chains
+    /// exceeding `MAX_ENCODING_CHAIN_DEPTH`.
     pub fn new(encoding: &str) -> Option<Self> {
         Self::new_chain(&[encoding])
     }
@@ -1059,22 +1257,56 @@ impl StreamDecompressor {
     /// Create a chained decompressor from every `Content-Encoding` header
     /// value, in listed order. Each value may be comma-separated;
     /// `identity` tokens are no-ops and are skipped. Returns `None` when
-    /// no real decoding stage remains or any token is unsupported.
+    /// no real decoding stage remains, any token is unsupported, or chain
+    /// depth exceeds `MAX_ENCODING_CHAIN_DEPTH`.
     pub fn new_chain(values: &[&str]) -> Option<Self> {
+        Self::new_chain_with_limits(
+            values,
+            ZSTD_MAX_DECODED_BYTES,
+            ZSTD_RATIO_CHECK_THRESHOLD,
+            ZSTD_MAX_EXPANSION_RATIO,
+        )
+    }
+
+    fn new_chain_with_limits(
+        values: &[&str],
+        max_decoded_bytes: u64,
+        ratio_check_threshold: u64,
+        max_expansion_ratio: u64,
+    ) -> Option<Self> {
         let listed = parse_content_encoding_list(values.iter().copied());
+        let budget = Arc::new(PipelineBudget::new(
+            max_decoded_bytes,
+            ratio_check_threshold,
+            max_expansion_ratio,
+        ));
         let mut stages = Vec::new();
         // Last-listed encoding was applied last, so decode it first.
         for token in listed.iter().rev() {
+            if token == "identity" {
+                continue;
+            }
+            if stages.len() >= MAX_ENCODING_CHAIN_DEPTH {
+                return None;
+            }
             let stage = match token.as_str() {
-                "identity" => continue,
-                "gzip" | "x-gzip" => {
-                    StreamDecompressorInner::Gzip(flate2::write::MultiGzDecoder::new(Vec::new()))
-                }
-                "deflate" => StreamDecompressorInner::Deflate(StreamingZlibDecoder::new()),
-                "br" => {
-                    StreamDecompressorInner::Brotli(brotli::DecompressorWriter::new(Vec::new(), 4096))
-                }
-                "zstd" => StreamDecompressorInner::Zstd(RawZstdStream::new()?),
+                "gzip" | "x-gzip" => StreamDecompressorInner::Gzip(
+                    flate2::write::MultiGzDecoder::new(GuardedWriter::new(budget.clone())),
+                ),
+                "deflate" => StreamDecompressorInner::Deflate(StreamingZlibDecoder::with_limits(
+                    max_decoded_bytes,
+                    ratio_check_threshold,
+                    max_expansion_ratio,
+                )),
+                "br" => StreamDecompressorInner::Brotli(brotli::DecompressorWriter::new(
+                    GuardedWriter::new(budget.clone()),
+                    4096,
+                )),
+                "zstd" => StreamDecompressorInner::Zstd(RawZstdStream::with_limits(
+                    max_decoded_bytes,
+                    ratio_check_threshold,
+                    max_expansion_ratio,
+                )?),
                 _ => return None,
             };
             stages.push(stage);
@@ -1084,6 +1316,7 @@ impl StreamDecompressor {
         }
         Some(Self {
             stages,
+            budget,
             fed_any_bytes: false,
         })
     }
@@ -1097,11 +1330,28 @@ impl StreamDecompressor {
     /// Feed a compressed chunk through every decode stage in order,
     /// invoking `on_output` with any fully decompressed bytes.
     pub fn feed<F: FnMut(&[u8])>(&mut self, chunk: &[u8], mut on_output: F) -> Result<(), String> {
+        if self.budget.is_failed() {
+            return Err("Decompression error: decoder in failed state".to_string());
+        }
         if chunk.is_empty() {
             return Ok(());
         }
         self.fed_any_bytes = true;
-        feed_pipeline(&mut self.stages, chunk, &mut on_output)
+        self.budget.record_input(chunk.len());
+        let budget = &self.budget;
+        let mut emit = |out: &[u8]| -> Result<(), String> {
+            if out.is_empty() {
+                return Ok(());
+            }
+            budget.record_final_output(out.len())?;
+            on_output(out);
+            Ok(())
+        };
+        let res = feed_pipeline(&mut self.stages, chunk, &mut emit);
+        if res.is_err() {
+            self.budget.mark_failed();
+        }
+        res
     }
 
     /// Complete decompression, flushing each stage into the next in
@@ -1109,24 +1359,26 @@ impl StreamDecompressor {
     /// Returns `Ok(())` cleanly when no bytes were ever fed (e.g. 0-byte `200 OK`
     /// responses carrying a `Content-Encoding` header across H1/H2/H3).
     pub fn finish<F: FnMut(&[u8])>(self, mut on_output: F) -> Result<(), String> {
+        if self.budget.is_failed() {
+            return Err("Decompression finish error: decoder in failed state".to_string());
+        }
         if !self.fed_any_bytes {
             return Ok(());
         }
-        let mut pending: Vec<u8> = Vec::new();
-        for mut stage in self.stages {
-            if !pending.is_empty() {
-                let to_feed = std::mem::take(&mut pending);
-                let mut mid = Vec::new();
-                feed_chain_stage(&mut stage, &to_feed, |out| mid.extend_from_slice(out))?;
-                pending = mid;
+        let budget = self.budget;
+        let mut emit = |out: &[u8]| -> Result<(), String> {
+            if out.is_empty() {
+                return Ok(());
             }
-            let flushed = finish_chain_stage(stage, |out| pending.extend_from_slice(out))?;
-            pending.extend_from_slice(&flushed);
+            budget.record_final_output(out.len())?;
+            on_output(out);
+            Ok(())
+        };
+        let res = finish_pipeline(self.stages, &mut emit);
+        if res.is_err() {
+            budget.mark_failed();
         }
-        if !pending.is_empty() {
-            on_output(&pending);
-        }
-        Ok(())
+        res
     }
 }
 
@@ -2381,5 +2633,119 @@ mod tests {
         // BTYPE=11 reserved), also raw-detected (CM != 8).
         let garbage = b"\xff\x00\xfe\x01\xde\xad\xbe\xef\x13\x37\xca\xfe\xba\xbe\x42\x99".repeat(8);
         assert_stream_fails(&garbage, "garbage bytes");
+    }
+
+    #[test]
+    fn test_content_encoding_chain_depth_cap() {
+        let payload = b"depth-capped payload";
+        let mut five = payload.to_vec();
+        for _ in 0..MAX_ENCODING_CHAIN_DEPTH {
+            five = gzip_encode(&five);
+        }
+        let five_header = vec!["gzip"; MAX_ENCODING_CHAIN_DEPTH].join(", ");
+        assert!(StreamDecompressor::new(&five_header).is_some());
+        assert_eq!(decompress_payload(&five_header, &five).unwrap(), payload);
+
+        let six_header = vec!["gzip"; MAX_ENCODING_CHAIN_DEPTH + 1].join(", ");
+        assert!(
+            StreamDecompressor::new(&six_header).is_none(),
+            "chain depth > MAX_ENCODING_CHAIN_DEPTH must be rejected"
+        );
+        assert!(
+            decompress_payload(&six_header, &five).is_err(),
+            "decompress_payload must reject chains deeper than MAX_ENCODING_CHAIN_DEPTH"
+        );
+    }
+
+    #[test]
+    fn test_stream_decompressor_cumulative_bomb_guard_gzip_and_brotli() {
+        let zeros = vec![0u8; 64 * 1024];
+
+        // 1. Gzip bomb exceeds 32 KiB limit
+        let gz_bomb = gzip_encode(&zeros);
+        let mut dec = StreamDecompressor::new_chain_with_limits(&["gzip"], 32 * 1024, 4 * 1024, 10)
+            .expect("gzip dec");
+        let mut err = dec.feed(&gz_bomb, |_| {}).err();
+        if err.is_none() {
+            err = dec.finish(|_| {}).err();
+        }
+        assert!(err.is_some(), "gzip bomb must trigger cumulative bomb guard");
+
+        // 2. Brotli bomb exceeds 32 KiB limit
+        let mut br_bomb = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut br_bomb, 4096, 5, 22);
+            w.write_all(&zeros).unwrap();
+        }
+        let mut dec = StreamDecompressor::new_chain_with_limits(&["br"], 32 * 1024, 4 * 1024, 10)
+            .expect("br dec");
+        let mut err = dec.feed(&br_bomb, |_| {}).err();
+        if err.is_none() {
+            err = dec.finish(|_| {}).err();
+        }
+        assert!(err.is_some(), "brotli bomb must trigger cumulative bomb guard");
+
+        // 3. Chained gzip, gzip bomb triggers cumulative cap
+        let double_gz_bomb = gzip_encode(&gz_bomb);
+        let mut dec = StreamDecompressor::new_chain_with_limits(
+            &["gzip, gzip"],
+            32 * 1024,
+            4 * 1024,
+            10,
+        )
+        .expect("double gzip dec");
+        let mut err = dec.feed(&double_gz_bomb, |_| {}).err();
+        if err.is_none() {
+            err = dec.finish(|_| {}).err();
+        }
+        assert!(err.is_some(), "chained gzip,gzip bomb must trigger cumulative bomb guard");
+    }
+
+    #[test]
+    fn test_stream_decompressor_brotli_truncated_close_error_propagates() {
+        let original = b"Brotli truncation regression test payload! ".repeat(64);
+        let mut compressed = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut compressed, 4096, 5, 22);
+            w.write_all(&original).unwrap();
+        }
+        let truncated = &compressed[..compressed.len() / 2];
+
+        let mut dec = StreamDecompressor::new("br").expect("br dec");
+        let mut out = Vec::new();
+        let feed_res = dec.feed(truncated, |b| out.extend_from_slice(b));
+        if feed_res.is_ok() {
+            assert!(
+                dec.finish(|b| out.extend_from_slice(b)).is_err(),
+                "truncated brotli stream must propagate d.close() error in finish()"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_valid_zlib_header_rejects_cinfo_gt_7() {
+        assert!(is_valid_zlib_header(&[0x78, 0x9C]));
+        // CMF = 0x88 has CM = 8 and CINFO = 8 (> 7); FLG = 0x1C makes (0x881C % 31) == 0.
+        assert_eq!((((0x88u16) << 8) | 0x1Cu16) % 31, 0);
+        assert!(
+            !is_valid_zlib_header(&[0x88, 0x1C]),
+            "zlib header with CINFO > 7 must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_feed_pipeline_aborts_immediately_on_downstream_error() {
+        // Outer layer is valid zlib wrapping invalid/corrupt inner zlib bytes.
+        let mut bad_inner = vec![0x78u8, 0x9c, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        bad_inner.extend_from_slice(&vec![0xAAu8; 64 * 1024]);
+        let wrapped = zlib_encode(&bad_inner);
+
+        let mut dec = StreamDecompressor::new("deflate, deflate").expect("chain dec");
+        assert!(
+            dec.feed(&wrapped, |_| {}).is_err(),
+            "downstream deflate error must abort pipeline immediately during feed"
+        );
+        // Sticky failure: finish() must also fail.
+        assert!(dec.finish(|_| {}).is_err());
     }
 }

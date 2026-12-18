@@ -92,7 +92,7 @@ use crate::protocols::tls::{
 use crate::protocols::proxy::{
     establish_http_connect_tunnel, establish_socks5_tunnel, ProxyConfig, ProxyRule, ProxyScheme,
 };
-use crate::BodyRingDescriptor;
+use crate::{write_all_to_ring, BodyRingDescriptor};
 
 /// A parsed HTTP response representation.
 #[derive(Debug, Clone)]
@@ -1109,14 +1109,7 @@ impl HttpClientEngine {
                 on_headers(refreshed.status, &refreshed.reason, &refreshed.headers);
                 if !refreshed.body.is_empty() {
                     if let Some(ring) = body_ring {
-                        let mut offset = 0;
-                        while offset < refreshed.body.len() && !ring.is_closed.load(Ordering::Acquire) {
-                            let written = ring.write_slice(&refreshed.body[offset..]);
-                            offset += written;
-                            if offset < refreshed.body.len() {
-                                ring.wait_drain(5);
-                            }
-                        }
+                        write_all_to_ring(ring, &refreshed.body);
                     }
                     on_data_chunk(&refreshed.body);
                 }
@@ -1213,7 +1206,11 @@ impl HttpClientEngine {
                 port: 0,
             });
 
-        let pool_key = PoolKey::new(options.session_id, &host, port, is_tls);
+        let resolved_proxy = match proxy_rule.scheme {
+            ProxyScheme::Direct => None,
+            scheme => Some((scheme, proxy_rule.host.clone(), proxy_rule.port)),
+        };
+        let pool_key = PoolKey::with_proxy(options.session_id, &host, port, is_tls, resolved_proxy);
 
         let active_cookie_jar = if self.manage_cookies.load(std::sync::atomic::Ordering::Relaxed) {
             Some(&self.cookie_jar)
@@ -1620,14 +1617,14 @@ impl HttpClientEngine {
                                 if let Some(ref mut dec) = decompressor {
                                     dec.feed(&chunk, |decompressed_slice| {
                                         if let Some(ring) = body_ring {
-                                            ring.write_slice(decompressed_slice);
+                                            write_all_to_ring(ring, decompressed_slice);
                                         }
                                         on_data_chunk(decompressed_slice);
                                     })
                                     .map_err(|e| format!("Decompression error: {}", e))?;
                                 } else {
                                     if let Some(ring) = body_ring {
-                                        ring.write_slice(&chunk);
+                                        write_all_to_ring(ring, &chunk);
                                     }
                                     on_data_chunk(&chunk);
                                 }
@@ -1647,7 +1644,7 @@ impl HttpClientEngine {
                     if let Some(dec) = decompressor.take() {
                         dec.finish(|decompressed_slice| {
                             if let Some(ring) = body_ring {
-                                ring.write_slice(decompressed_slice);
+                                write_all_to_ring(ring, decompressed_slice);
                             }
                             on_data_chunk(decompressed_slice);
                         })
@@ -1732,14 +1729,7 @@ impl HttpClientEngine {
                                 if let Some(ref mut dec) = decompressor {
                                     dec.feed(&chunk, |decompressed_slice| {
                                         if let Some(ring) = body_ring {
-                                            let mut offset = 0;
-                                            while offset < decompressed_slice.len() && !ring.is_closed.load(Ordering::Acquire) {
-                                                let written = ring.write_slice(&decompressed_slice[offset..]);
-                                                offset += written;
-                                                if offset < decompressed_slice.len() {
-                                                    ring.wait_drain(5);
-                                                }
-                                            }
+                                            write_all_to_ring(ring, decompressed_slice);
                                         }
                                         on_data_chunk(decompressed_slice);
                                     })
@@ -1747,14 +1737,7 @@ impl HttpClientEngine {
                                 } else {
                                     // Progressive zero-copy write directly to BodyRing
                                     if let Some(ring) = body_ring {
-                                        let mut offset = 0;
-                                        while offset < chunk.len() && !ring.is_closed.load(Ordering::Acquire) {
-                                            let written = ring.write_slice(&chunk[offset..]);
-                                            offset += written;
-                                            if offset < chunk.len() {
-                                                ring.wait_drain(5);
-                                            }
-                                        }
+                                        write_all_to_ring(ring, &chunk);
                                     }
                                     // Invoke callback with borrowed slice
                                     on_data_chunk(&chunk);
@@ -1764,7 +1747,7 @@ impl HttpClientEngine {
                                 if let Some(dec) = decompressor.take() {
                                     dec.finish(|decompressed_slice| {
                                         if let Some(ring) = body_ring {
-                                            ring.write_slice(decompressed_slice);
+                                            write_all_to_ring(ring, decompressed_slice);
                                         }
                                         on_data_chunk(decompressed_slice);
                                     })

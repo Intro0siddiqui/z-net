@@ -1,23 +1,38 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::protocols::proxy::ProxyScheme;
+
 /// Key used to partition idle keep-alive connections.
-/// Incorporates `session_id` so private browsing sessions do not share pooled sockets.
+/// Incorporates `session_id` so private browsing sessions do not share pooled sockets,
+/// and `proxy` so direct and proxied connections (or distinct proxies) never collide.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     pub session_id: u64,
     pub host: String,
     pub port: u16,
     pub is_tls: bool,
+    pub proxy: Option<(ProxyScheme, String, u16)>,
 }
 
 impl PoolKey {
     pub fn new(session_id: u64, host: &str, port: u16, is_tls: bool) -> Self {
+        Self::with_proxy(session_id, host, port, is_tls, None)
+    }
+
+    pub fn with_proxy(
+        session_id: u64,
+        host: &str,
+        port: u16,
+        is_tls: bool,
+        proxy: Option<(ProxyScheme, String, u16)>,
+    ) -> Self {
         Self {
             session_id,
             host: host.to_ascii_lowercase(),
             port,
             is_tls,
+            proxy: proxy.map(|(scheme, phost, pport)| (scheme, phost.to_ascii_lowercase(), pport)),
         }
     }
 }
@@ -171,5 +186,47 @@ mod tests {
         assert_eq!(pool.total_idle(), 3);
         pool.clear_session(42);
         assert_eq!(pool.total_idle(), 1);
+    }
+
+    #[test]
+    fn test_pool_key_partitions_by_resolved_proxy() {
+        let mut pool = ConnectionPool::new(6, Duration::from_secs(60));
+        let direct = PoolKey::with_proxy(0, "example.com", 443, true, None);
+        let http_proxy_a = PoolKey::with_proxy(
+            0,
+            "example.com",
+            443,
+            true,
+            Some((ProxyScheme::Http, "Proxy-A.Local".to_string(), 8080)),
+        );
+        let http_proxy_a_lower = PoolKey::with_proxy(
+            0,
+            "example.com",
+            443,
+            true,
+            Some((ProxyScheme::Http, "proxy-a.local".to_string(), 8080)),
+        );
+        let http_proxy_b = PoolKey::with_proxy(
+            0,
+            "example.com",
+            443,
+            true,
+            Some((ProxyScheme::Http, "proxy-b.local".to_string(), 8080)),
+        );
+        let socks5_proxy_a = PoolKey::with_proxy(
+            0,
+            "example.com",
+            443,
+            true,
+            Some((ProxyScheme::Socks5, "proxy-a.local".to_string(), 8080)),
+        );
+
+        pool.put(direct.clone(), 1, false);
+        pool.put(http_proxy_a.clone(), 2, false);
+
+        assert!(pool.get(&http_proxy_b).is_none());
+        assert!(pool.get(&socks5_proxy_a).is_none());
+        assert_eq!(pool.get(&http_proxy_a_lower).expect("proxy host case-insensitive").socket, 2);
+        assert_eq!(pool.get(&direct).expect("direct socket isolated").socket, 1);
     }
 }

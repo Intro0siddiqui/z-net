@@ -14,7 +14,12 @@
 
 const std = @import("std");
 
-threadlocal var active_scratch_arena: ?*const std.heap.ArenaAllocator = null;
+const ActiveFrame = struct {
+    arena: *const std.heap.ArenaAllocator,
+    prev: ?*const ActiveFrame,
+};
+
+threadlocal var active_scratch_head: ?*const ActiveFrame = null;
 
 /// Returns `true` if `T` is `std.mem.Allocator`, a pointer/slice, or transitively
 /// contains any pointer, slice, optional-of-pointer, or allocator field.
@@ -139,33 +144,49 @@ pub fn assertPod(comptime T: type) void {
 /// Recursively inspects `.pointer` child types so mutable out-pointers,
 /// `std.mem.Allocator` / `std.heap.ArenaAllocator` handles, opaque handles,
 /// and `*const`/`[]const` wrappers containing them are all rejected.
-pub fn isSafeScratchArg(comptime T: type) bool {
-    if (T == std.mem.Allocator or T == std.heap.ArenaAllocator) return false;
+fn isSafeScratchArgInner(comptime T: type, comptime visited: []const type) bool {
+    return comptime blk: {
+        for (visited) |V| {
+            if (V == T) break :blk true;
+        }
+        if (T == std.mem.Allocator or T == std.heap.ArenaAllocator) break :blk false;
 
-    return switch (@typeInfo(T)) {
-        .pointer => |p| blk: {
-            if (!p.is_const) break :blk false;
-            break :blk isSafeScratchArg(p.child);
-        },
-        .optional => |opt| isSafeScratchArg(opt.child),
-        .array => |arr| isSafeScratchArg(arr.child),
-        .vector => |vec| isSafeScratchArg(vec.child),
-        .error_union => |eu| isSafeScratchArg(eu.payload),
-        .@"struct" => |s| blk: {
-            inline for (s.fields) |field| {
-                if (!isSafeScratchArg(field.type)) break :blk false;
+        const next_arr = next_blk: {
+            var buf: [visited.len + 1]type = undefined;
+            for (visited, 0..) |V, i| {
+                buf[i] = V;
             }
-            break :blk true;
-        },
-        .@"union" => |u| blk: {
-            inline for (u.fields) |field| {
-                if (!isSafeScratchArg(field.type)) break :blk false;
-            }
-            break :blk true;
-        },
-        .@"opaque" => false,
-        else => true,
+            buf[visited.len] = T;
+            break :next_blk buf;
+        };
+        const next_visited: []const type = &next_arr;
+
+        break :blk switch (@typeInfo(T)) {
+            .pointer => |p| p.is_const and isSafeScratchArgInner(p.child, next_visited),
+            .optional => |opt| isSafeScratchArgInner(opt.child, next_visited),
+            .array => |arr| isSafeScratchArgInner(arr.child, next_visited),
+            .vector => |vec| isSafeScratchArgInner(vec.child, next_visited),
+            .error_union => |eu| isSafeScratchArgInner(eu.payload, next_visited),
+            .@"struct" => |s| struct_blk: {
+                for (s.fields) |field| {
+                    if (!isSafeScratchArgInner(field.type, next_visited)) break :struct_blk false;
+                }
+                break :struct_blk true;
+            },
+            .@"union" => |u| union_blk: {
+                for (u.fields) |field| {
+                    if (!isSafeScratchArgInner(field.type, next_visited)) break :union_blk false;
+                }
+                break :union_blk true;
+            },
+            .@"opaque" => false,
+            else => true,
+        };
     };
+}
+
+pub fn isSafeScratchArg(comptime T: type) bool {
+    return isSafeScratchArgInner(T, &.{});
 }
 
 /// Compile-time assertion that every element of tuple `ArgsT` is safe to pass
@@ -260,15 +281,19 @@ pub fn withScratch(
         }
     }
 
-    if (active_scratch_arena) |active| {
-        if (active == arena) {
+    var cursor = active_scratch_head;
+    while (cursor) |frame| : (cursor = frame.prev) {
+        if (frame.arena == arena) {
             @panic("comptime_safety.withScratch: re-entrant use of the same ArenaAllocator");
         }
     }
-    const prev_arena = active_scratch_arena;
-    active_scratch_arena = arena;
+    const frame = ActiveFrame{
+        .arena = arena,
+        .prev = active_scratch_head,
+    };
+    active_scratch_head = &frame;
     defer {
-        active_scratch_arena = prev_arena;
+        active_scratch_head = frame.prev;
         _ = arena.reset(.retain_capacity);
     }
 
@@ -382,9 +407,19 @@ fn scratchZeroArgs(alloc: std.mem.Allocator) !u32 {
     return sum;
 }
 
+const TestSelfRefConstNode = struct {
+    value: u64,
+    next: ?*const TestSelfRefConstNode,
+};
+
+const TestSelfRefWithMutField = struct {
+    next: ?*const TestSelfRefWithMutField,
+    out: *u8,
+};
+
 fn scratchObserveActive(alloc: std.mem.Allocator) !bool {
     _ = try alloc.alloc(u8, 8);
-    return active_scratch_arena != null;
+    return active_scratch_head != null;
 }
 
 fn escapingSliceFn(_: std.mem.Allocator) []const u8 {
@@ -492,9 +527,14 @@ test "isSafeScratchArg and assertSafeScratchArgs reject mutable out-pointers, al
     try std.testing.expect(!isSafeScratchArg(*const TestConstWrapperWithMutPtr));
     try std.testing.expect(!isSafeScratchArg([]const TestStructWithOptionalPtr));
     try std.testing.expect(!isSafeScratchArg(*const anyopaque));
+
+    // Self-referential structs via const pointers must terminate without infinite comptime recursion
+    try std.testing.expect(isSafeScratchArg(TestSelfRefConstNode));
+    try std.testing.expect(isSafeScratchArg(*const TestSelfRefConstNode));
+    try std.testing.expect(!isSafeScratchArg(TestSelfRefWithMutField));
 }
 
-test "assertNoEscapeReturn and withScratch execute safely, track active_scratch_arena, and reset arena" {
+test "assertNoEscapeReturn and withScratch execute safely, track active_scratch_head, and reset arena" {
     comptime {
         assertNoEscapeReturn(scratchSumBytes);
         assertNoEscapeReturn(scratchZeroArgs);
@@ -508,10 +548,10 @@ test "assertNoEscapeReturn and withScratch execute safely, track active_scratch_
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    try std.testing.expect(active_scratch_arena == null);
+    try std.testing.expect(active_scratch_head == null);
     const was_active = try withScratch(&arena, scratchObserveActive, .{});
     try std.testing.expect(was_active);
-    try std.testing.expect(active_scratch_arena == null);
+    try std.testing.expect(active_scratch_head == null);
 
     const sum = try withScratch(&arena, scratchSumBytes, .{ "ABC", 2 });
     try std.testing.expectEqual(@as(u64, (65 + 66 + 67) * 2), sum);

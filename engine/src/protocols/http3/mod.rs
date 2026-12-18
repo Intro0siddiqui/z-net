@@ -16,7 +16,7 @@ use crate::protocols::compression::StreamDecompressor;
 use crate::protocols::dns::DnsResolver;
 use crate::protocols::http::client::HttpRequestOptions;
 use crate::protocols::tls::{BoringSessionStore, BoringTlsConfig};
-use crate::BodyRingDescriptor;
+use crate::{write_all_to_ring, BodyRingDescriptor};
 
 pub fn encode_varint(val: u64, buf: &mut Vec<u8>) {
     if val < 64 {
@@ -489,7 +489,7 @@ impl Http3Client {
 
             loop {
                 match h3_conn.poll(&mut state.conn) {
-                    Ok((sid, quiche::h3::Event::Headers { list, .. })) if sid == req_stream_id => {
+                    Ok((sid, quiche::h3::Event::Headers { list, more_frames })) if sid == req_stream_id => {
                         let mut status: u16 = 200;
                         let mut headers_vec = Vec::with_capacity(list.len());
                         for hdr in list {
@@ -509,11 +509,11 @@ impl Http3Client {
                         }
 
                         if !headers_dispatched {
-                            let is_no_body_response = options.method.eq_ignore_ascii_case("HEAD")
+                            let is_head_or_status_no_body = options.method.eq_ignore_ascii_case("HEAD")
                                 || (100..200).contains(&status)
                                 || status == 204
                                 || status == 304;
-                            if !is_no_body_response {
+                            if !is_head_or_status_no_body {
                                 if let Some((_, cl_val)) = headers_vec
                                     .iter()
                                     .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
@@ -523,6 +523,9 @@ impl Http3Client {
                                     }
                                 }
                             }
+                            let is_no_body_response = is_head_or_status_no_body
+                                || !more_frames
+                                || expected_content_length == Some(0);
 
                             let should_decompress = options.transparent_decompression
                                 && !has_range_header
@@ -555,31 +558,13 @@ impl Http3Client {
                                     if let Some(ref mut dec) = decompressor {
                                         dec.feed(chunk, |decompressed| {
                                             if let Some(ring) = body_ring {
-                                                let mut offset = 0;
-                                                while offset < decompressed.len()
-                                                    && !ring.is_closed.load(Ordering::Acquire)
-                                                {
-                                                    let written = ring.write_slice(&decompressed[offset..]);
-                                                    offset += written;
-                                                    if offset < decompressed.len() {
-                                                        ring.wait_drain(5);
-                                                    }
-                                                }
+                                                write_all_to_ring(ring, decompressed);
                                             }
                                             on_data_chunk(decompressed);
                                         })?;
                                     } else {
                                         if let Some(ring) = body_ring {
-                                            let mut offset = 0;
-                                            while offset < chunk.len()
-                                                && !ring.is_closed.load(Ordering::Acquire)
-                                            {
-                                                let written = ring.write_slice(&chunk[offset..]);
-                                                offset += written;
-                                                if offset < chunk.len() {
-                                                    ring.wait_drain(5);
-                                                }
-                                            }
+                                            write_all_to_ring(ring, chunk);
                                         }
                                         on_data_chunk(chunk);
                                     }
@@ -653,7 +638,7 @@ impl Http3Client {
         if let Some(dec) = decompressor.take() {
             dec.finish(|decompressed| {
                 if let Some(ring) = body_ring {
-                    ring.write_slice(decompressed);
+                    write_all_to_ring(ring, decompressed);
                 }
                 on_data_chunk(decompressed);
             })?;

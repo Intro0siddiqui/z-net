@@ -259,6 +259,7 @@ const BrotliDecoder = struct {
 
     fn wrap(sink: Sink) error{OutOfMemory}!Decoder {
         const h = znet_brotli_decoder_new() orelse return error.OutOfMemory;
+        errdefer znet_brotli_decoder_free(h);
         const state = try std.heap.c_allocator.create(BrotliDecoder);
         state.* = .{ .handle = h, .sink = sink };
         return Decoder{ .ptr = state, .vtable = &vtable };
@@ -319,6 +320,7 @@ const ZstdDecoder = struct {
 
     fn wrap(sink: Sink) error{OutOfMemory}!Decoder {
         const h = znet_zstd_decoder_new() orelse return error.OutOfMemory;
+        errdefer znet_zstd_decoder_free(h);
         const state = try std.heap.c_allocator.create(ZstdDecoder);
         state.* = .{ .handle = h, .sink = sink };
         return Decoder{ .ptr = state, .vtable = &vtable };

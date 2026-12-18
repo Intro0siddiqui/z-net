@@ -203,6 +203,20 @@ impl BodyRingDescriptor {
     }
 }
 
+/// Write an entire slice into a `BodyRingDescriptor`, waiting for the consumer to
+/// drain in bounded 5 ms intervals when the ring fills up, and stopping early if
+/// the ring is closed.
+pub fn write_all_to_ring(ring: &BodyRingDescriptor, data: &[u8]) {
+    let mut offset = 0;
+    while offset < data.len() && !ring.is_closed.load(Ordering::Acquire) {
+        let written = ring.write_slice(&data[offset..]);
+        offset += written;
+        if offset < data.len() {
+            ring.wait_drain(5);
+        }
+    }
+}
+
 // ============================================================
 // State Machines
 // ============================================================
@@ -287,19 +301,25 @@ impl TlsState {
     }
 }
 
-/// Network engine state
-pub struct NetEngine {
-    pub proactor: Proactor,
+/// Interior-mutable state protected by a `Mutex` so every FFI entrypoint can
+/// borrow `&NetEngine` without creating aliasing `&mut NetEngine` references.
+struct NetEngineState {
+    proactor: Proactor,
     connections: HashMap<usize, Connection>,
     next_tls_id: usize,
     tls_states: HashMap<usize, Box<TlsState>>,
     next_conn_id: usize,
-    tls_config: Arc<BoringTlsConfig>,
-    pub http_engine: protocols::http::client::HttpClientEngine,
     body_rings: HashMap<u64, *mut BodyRingDescriptor>,
     conn_body_rings: HashMap<usize, u64>,
     quic_conns: HashMap<usize, crate::protocols::http3::QuicHandshakeState>,
     next_quic_id: usize,
+}
+
+/// Network engine state
+pub struct NetEngine {
+    state: std::sync::Mutex<NetEngineState>,
+    tls_config: Arc<BoringTlsConfig>,
+    pub http_engine: protocols::http::client::HttpClientEngine,
     metrics: NetworkMetrics,
     pub last_error: std::sync::Mutex<Option<String>>,
 }
@@ -320,17 +340,19 @@ impl NetEngine {
         let http_engine = protocols::http::client::HttpClientEngine::new(boring_tls.clone());
 
         Ok(Self {
-            proactor,
-            connections: HashMap::new(),
-            next_tls_id: 1,
-            tls_states: HashMap::new(),
-            next_conn_id: 1,
+            state: std::sync::Mutex::new(NetEngineState {
+                proactor,
+                connections: HashMap::new(),
+                next_tls_id: 1,
+                tls_states: HashMap::new(),
+                next_conn_id: 1,
+                body_rings: HashMap::new(),
+                conn_body_rings: HashMap::new(),
+                quic_conns: HashMap::new(),
+                next_quic_id: 1,
+            }),
             tls_config: boring_tls,
             http_engine,
-            body_rings: HashMap::new(),
-            conn_body_rings: HashMap::new(),
-            quic_conns: HashMap::new(),
-            next_quic_id: 1,
             metrics: NetworkMetrics {
                 total_packets_sent: 0,
                 total_packets_received: 0,
@@ -343,17 +365,29 @@ impl NetEngine {
             last_error: std::sync::Mutex::new(None),
         })
     }
-    
-    fn poll(&mut self, timeout_ms: i32) -> i32 {
+
+    fn poll(&self, timeout_ms: i32) -> i32 {
+        let mut state = match self.state.lock() {
+            Ok(s) => s,
+            Err(_) => return -1,
+        };
+        let NetEngineState {
+            ref mut proactor,
+            ref mut connections,
+            ref conn_body_rings,
+            ref body_rings,
+            ..
+        } = *state;
+
         // 1. Check for paused connections that can be resumed (Low Watermark: 50%)
-        for (conn_id, &ring_id) in self.conn_body_rings.iter() {
-            if let Some(conn) = self.connections.get_mut(conn_id) {
+        for (conn_id, &ring_id) in conn_body_rings.iter() {
+            if let Some(conn) = connections.get_mut(conn_id) {
                 if conn.is_paused {
-                    if let Some(&ring_ptr) = self.body_rings.get(&ring_id) {
+                    if let Some(&ring_ptr) = body_rings.get(&ring_id) {
                         let ring = unsafe { &*ring_ptr };
                         let available_read = ring.head.load(Ordering::Acquire).wrapping_sub(ring.tail.load(Ordering::Acquire)) as usize;
                         if available_read < (ring.capacity * 50 / 100) {
-                            let _ = self.proactor.attach(conn.stream.as_raw_fd());
+                            let _ = proactor.attach(conn.stream.as_raw_fd());
                             conn.is_paused = false;
                         }
                     }
@@ -366,8 +400,8 @@ impl NetEngine {
         } else {
             None
         };
-        
-        match self.proactor.poll(timeout) {
+
+        match proactor.poll(timeout) {
             Ok(_) => 0,
             Err(_) => -1,
         }
@@ -409,20 +443,20 @@ pub extern "C" fn net_connect_tls(
         return null_mut();
     }
     
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
-    
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
+
     let host_str = unsafe {
         std::ffi::CStr::from_ptr(host)
             .to_string_lossy()
             .into_owned()
     };
-    
+
     let addr_str = format!("{}:{}", host_str, port);
     let addrs = match addr_str.to_socket_addrs() {
         Ok(a) => a,
         Err(_) => return null_mut(),
     };
-    
+
     let mut stream = None;
     for addr in addrs {
         if let Ok(s) = TcpStream::connect(addr) {
@@ -430,34 +464,40 @@ pub extern "C" fn net_connect_tls(
             break;
         }
     }
-    
+
     let stream = match stream {
         Some(s) => s,
         None => return null_mut(),
     };
-    
+
     // Enable TCP_NODELAY to avoid 40ms stall
     let _ = stream.set_nodelay(true);
-    
-    let conn_id = engine.next_conn_id;
-    engine.next_conn_id += 1;
-    
-    if engine.proactor.attach(stream.as_raw_fd()).is_err() {
+
+    let mut conn = Connection::new(stream, host_str, port);
+
+    // Initialize TLS if explicitly requested — fail closed instead of downgrading to plaintext.
+    if use_tls {
+        let cloned = match conn.stream.try_clone() {
+            Ok(s) => s,
+            Err(_) => return null_mut(),
+        };
+        let tls = match engine.tls_config.connect_blocking(&conn.host, cloned, Some(b"\x02h2\x08http/1.1")) {
+            Ok(t) => t,
+            Err(_) => return null_mut(),
+        };
+        conn.tlsconn = Some(tls);
+    }
+
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return null_mut(),
+    };
+    if state.proactor.attach(conn.stream.as_raw_fd()).is_err() {
         return null_mut();
     }
-    
-    let mut conn = Connection::new(stream, host_str, port);
-    
-    // Initialize TLS if explicitly requested
-    if use_tls {
-        if let Ok(cloned) = conn.stream.try_clone() {
-            if let Ok(tls) = engine.tls_config.connect_blocking(&conn.host, cloned, Some(b"\x02h2\x08http/1.1")) {
-                conn.tlsconn = Some(tls);
-            }
-        }
-    }
-    
-    engine.connections.insert(conn_id, conn);
+    let conn_id = state.next_conn_id;
+    state.next_conn_id += 1;
+    state.connections.insert(conn_id, conn);
     conn_id as ConnectionHandle
 }
 
@@ -485,7 +525,11 @@ pub extern "C" fn net_conn_alpn_protocol(
     }
     let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let conn_id = conn_handle as usize;
-    if let Some(conn) = engine.connections.get(&conn_id) {
+    let state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    if let Some(conn) = state.connections.get(&conn_id) {
         if let Some(ref tls) = conn.tlsconn {
             if let Some(alpn) = tls.ssl().selected_alpn_protocol() {
                 let to_copy = alpn.len().min(out_buf_len);
@@ -508,10 +552,14 @@ pub extern "C" fn net_close(engine_handle: NetEngineHandle, conn_handle: Connect
         return NS_ERROR_FAILURE;
     }
     
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let conn_id = conn_handle as usize;
-    
-    if engine.connections.remove(&conn_id).is_some() {
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+
+    if state.connections.remove(&conn_id).is_some() {
         NS_OK
     } else {
         NS_ERROR_FAILURE
@@ -531,14 +579,24 @@ pub extern "C" fn net_read(
         return NS_ERROR_FAILURE;
     }
     
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let conn_id = conn_handle as usize;
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    let NetEngineState {
+        ref mut connections,
+        ref conn_body_rings,
+        ref body_rings,
+        ..
+    } = *state;
 
     // 1. Check if we have a bound BodyRing for zero-copy Pull
-    if let Some(&ring_id) = engine.conn_body_rings.get(&conn_id) {
-        if let Some(&ring_ptr) = engine.body_rings.get(&ring_id) {
+    if let Some(&ring_id) = conn_body_rings.get(&conn_id) {
+        if let Some(&ring_ptr) = body_rings.get(&ring_id) {
             let ring = unsafe { &*ring_ptr };
-            let connection = match engine.connections.get_mut(&conn_id) {
+            let connection = match connections.get_mut(&conn_id) {
                 Some(c) => c,
                 None => return NS_ERROR_FAILURE,
             };
@@ -584,11 +642,11 @@ pub extern "C" fn net_read(
         }
     }
     
-    let connection = match engine.connections.get_mut(&conn_id) {
+    let connection = match connections.get_mut(&conn_id) {
         Some(c) => c,
         None => return NS_ERROR_FAILURE,
     };
-    
+
     let dst = unsafe { from_raw_parts_mut(buffer, buffer_len) };
     
     if let Some(ref mut tlsconn) = connection.tlsconn {
@@ -633,10 +691,14 @@ pub extern "C" fn net_write(
         return NS_ERROR_FAILURE;
     }
     
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let conn_id = conn_handle as usize;
-    
-    let connection = match engine.connections.get_mut(&conn_id) {
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+
+    let connection = match state.connections.get_mut(&conn_id) {
         Some(c) => c,
         None => return NS_ERROR_FAILURE,
     };
@@ -683,7 +745,7 @@ pub extern "C" fn net_poll(
         return NS_ERROR_FAILURE;
     }
     
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     engine.poll(timeout_ms)
 }
 
@@ -736,7 +798,7 @@ pub extern "C" fn net_http_execute(
     if engine_handle.is_null() || method.is_null() || url.is_null() || out_response.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
 
     let method_str = unsafe { std::ffi::CStr::from_ptr(method).to_string_lossy().into_owned() };
     let url_str = unsafe { std::ffi::CStr::from_ptr(url).to_string_lossy().into_owned() };
@@ -853,7 +915,7 @@ pub extern "C" fn net_pool_clear_session(engine_handle: NetEngineHandle, session
     if engine_handle.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     engine.http_engine.clear_session(session_id);
     NS_OK
 }
@@ -954,7 +1016,12 @@ pub extern "C" fn net_http_execute_streaming(
     }
 
     let ring_opt = if body_ring_id > 0 {
-        engine.body_rings.get(&body_ring_id).map(|&ptr| unsafe { &*ptr })
+        engine
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.body_rings.get(&body_ring_id).copied())
+            .map(|ptr| unsafe { &*ptr })
     } else {
         None
     };
@@ -1038,7 +1105,7 @@ pub extern "C" fn net_cookie_jar_store(
     if engine_handle.is_null() || url.is_null() || set_cookie_str.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let url_str = unsafe { std::ffi::CStr::from_ptr(url).to_string_lossy() };
     let cookie_str = unsafe { std::ffi::CStr::from_ptr(set_cookie_str).to_string_lossy() };
 
@@ -1065,7 +1132,7 @@ pub extern "C" fn net_cookie_jar_get_header(
     if engine_handle.is_null() || url.is_null() || out_buf.is_null() || max_len == 0 {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let url_str = unsafe { std::ffi::CStr::from_ptr(url).to_string_lossy() };
 
     let parsed_url = match url::Url::parse(&url_str) {
@@ -1095,7 +1162,7 @@ pub extern "C" fn net_cookie_jar_clear(
     session_id: u64,
 ) {
     if !engine_handle.is_null() {
-        let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+        let engine = unsafe { &*(engine_handle as *const NetEngine) };
         engine.http_engine.cookie_jar.clear_session(session_id);
     }
 }
@@ -1112,11 +1179,11 @@ pub extern "C" fn net_http3_connect(
     host: *const c_char,
     port: u16,
 ) -> ConnHandle {
-    if engine_handle.is_null() {
+    if engine_handle.is_null() || host.is_null() {
         return null_mut();
     }
 
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
 
     let host_str = unsafe {
         let cstr = std::ffi::CStr::from_ptr(host);
@@ -1134,20 +1201,13 @@ pub extern "C" fn net_http3_connect(
         None => return null_mut(),
     };
 
-    // HTTP/3 (QUIC) requires a UDP socket. Mio support for UDP is standard.
+    // HTTP/3 (QUIC) requires a UDP socket.
     let socket = match std::net::UdpSocket::bind("0.0.0.0:0") {
         Ok(s) => s,
         Err(_) => return null_mut(),
     };
 
     if socket.set_nonblocking(true).is_err() {
-        return null_mut();
-    }
-
-    let conn_id = engine.next_quic_id;
-    engine.next_quic_id += 1;
-
-    if engine.proactor.attach(socket.as_raw_fd()).is_err() {
         return null_mut();
     }
 
@@ -1161,7 +1221,16 @@ pub extern "C" fn net_http3_connect(
         Err(_) => return null_mut(),
     };
 
-    engine.quic_conns.insert(conn_id, quic_state);
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return null_mut(),
+    };
+    if state.proactor.attach(quic_state.socket.as_raw_fd()).is_err() {
+        return null_mut();
+    }
+    let conn_id = state.next_quic_id;
+    state.next_quic_id += 1;
+    state.quic_conns.insert(conn_id, quic_state);
 
     conn_id as ConnHandle
 }
@@ -1175,8 +1244,12 @@ pub extern "C" fn net_body_ring_register(
     if engine_handle.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
-    engine.body_rings.insert(id, ptr);
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    state.body_rings.insert(id, ptr);
     0
 }
 
@@ -1185,8 +1258,12 @@ pub extern "C" fn net_body_ring_unregister(engine_handle: NetEngineHandle, id: u
     if engine_handle.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
-    engine.body_rings.remove(&id);
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    state.body_rings.remove(&id);
     0
 }
 
@@ -1199,9 +1276,13 @@ pub extern "C" fn net_conn_bind_body_ring(
     if engine_handle.is_null() || conn_handle.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let conn_id = conn_handle as usize;
-    engine.conn_body_rings.insert(conn_id, id);
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    state.conn_body_rings.insert(conn_id, id);
     0
 }
 
@@ -1211,16 +1292,7 @@ pub extern "C" fn net_get_metrics(engine_handle: NetEngineHandle) -> *const Netw
         return std::ptr::null();
     }
 
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
-    engine.metrics = NetworkMetrics {
-        total_packets_sent: engine.metrics.total_packets_sent,
-        total_packets_received: engine.metrics.total_packets_received,
-        packet_loss_rate: 0.0,
-        average_latency_ms: 0.0,
-        jitter_ms: 0.0,
-        throughput_mbps: 0.0,
-        connection_quality_score: 100.0,
-    };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     &engine.metrics as *const NetworkMetrics
 }
 
@@ -1251,7 +1323,7 @@ pub extern "C" fn net_tls_create(
     if engine_handle.is_null() || host.is_null() {
         return null_mut();
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
 
     let host_str = unsafe {
         match std::ffi::CStr::from_ptr(host).to_str() {
@@ -1260,14 +1332,18 @@ pub extern "C" fn net_tls_create(
         }
     };
 
-    let state = match TlsState::new(host_str, port, engine.tls_config.clone()) {
+    let tls_state = match TlsState::new(host_str, port, engine.tls_config.clone()) {
         Ok(s) => s,
         Err(_) => return null_mut(),
     };
 
-    let tls_id = engine.next_tls_id;
-    engine.next_tls_id += 1;
-    engine.tls_states.insert(tls_id, Box::new(state));
+    let mut state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return null_mut(),
+    };
+    let tls_id = state.next_tls_id;
+    state.next_tls_id += 1;
+    state.tls_states.insert(tls_id, Box::new(tls_state));
 
     tls_id as TlsHandle
 }
@@ -1284,9 +1360,13 @@ pub extern "C" fn net_tls_read(
     if engine_handle.is_null() || tls_handle.is_null() || buffer.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let tls_id = tls_handle as usize;
-    let state = match engine.tls_states.get_mut(&tls_id) {
+    let mut eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    let state = match eng_state.tls_states.get_mut(&tls_id) {
         Some(s) => s,
         None => return NS_ERROR_FAILURE,
     };
@@ -1319,9 +1399,13 @@ pub extern "C" fn net_tls_write(
     if engine_handle.is_null() || tls_handle.is_null() || data.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let tls_id = tls_handle as usize;
-    let state = match engine.tls_states.get_mut(&tls_id) {
+    let mut eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    let state = match eng_state.tls_states.get_mut(&tls_id) {
         Some(s) => s,
         None => return NS_ERROR_FAILURE,
     };
@@ -1354,7 +1438,11 @@ pub extern "C" fn net_tls_protocol_version(
     }
     let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let tls_id = tls_handle as usize;
-    let state = match engine.tls_states.get(&tls_id) {
+    let eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let state = match eng_state.tls_states.get(&tls_id) {
         Some(s) => s,
         None => return 0,
     };
@@ -1372,7 +1460,11 @@ pub extern "C" fn net_tls_verify_result(
     }
     let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let tls_id = tls_handle as usize;
-    let state = match engine.tls_states.get(&tls_id) {
+    let eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return TlsVerifyResult::Rejected,
+    };
+    let state = match eng_state.tls_states.get(&tls_id) {
         Some(s) => s,
         None => return TlsVerifyResult::Rejected,
     };
@@ -1396,7 +1488,11 @@ pub extern "C" fn net_tls_peer_certificate(
     }
     let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let tls_id = tls_handle as usize;
-    let state = match engine.tls_states.get(&tls_id) {
+    let eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    let state = match eng_state.tls_states.get(&tls_id) {
         Some(s) => s,
         None => return -1,
     };
@@ -1422,9 +1518,13 @@ pub extern "C" fn net_tls_close(engine_handle: NetEngineHandle, tls_handle: TlsH
     if engine_handle.is_null() || tls_handle.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let tls_id = tls_handle as usize;
-    match engine.tls_states.remove(&tls_id) {
+    let mut eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    match eng_state.tls_states.remove(&tls_id) {
         Some(mut state) => {
             state.is_closed = true;
             let _ = state.tls.shutdown();
@@ -1447,10 +1547,14 @@ pub extern "C" fn net_http3_drive(engine_handle: NetEngineHandle, conn_handle: C
     if engine_handle.is_null() || conn_handle.is_null() {
         return -1;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let conn_id = conn_handle as usize;
+    let mut eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
 
-    match engine.quic_conns.get_mut(&conn_id) {
+    match eng_state.quic_conns.get_mut(&conn_id) {
         Some(state) => state.drive_nonblocking(),
         None => -1,
     }
@@ -1462,11 +1566,15 @@ pub extern "C" fn net_http3_close(engine_handle: NetEngineHandle, conn_handle: C
     if engine_handle.is_null() || conn_handle.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let conn_id = conn_handle as usize;
+    let mut eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
 
     // Drain the connection cleanly so the peer sees a CONNECTION_CLOSE.
-    if let Some(mut state) = engine.quic_conns.remove(&conn_id) {
+    if let Some(mut state) = eng_state.quic_conns.remove(&conn_id) {
         state.close_gracefully();
     }
     NS_OK
@@ -1484,7 +1592,7 @@ pub extern "C" fn net_quic_migrate(
     if engine_handle.is_null() || conn_handle.is_null() || new_local_ip.is_null() {
         return NS_ERROR_FAILURE;
     }
-    let engine = unsafe { &mut *(engine_handle as *mut NetEngine) };
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
     let conn_id = conn_handle as usize;
 
     let ip_str = unsafe { std::ffi::CStr::from_ptr(new_local_ip) }.to_string_lossy();
@@ -1493,11 +1601,6 @@ pub extern "C" fn net_quic_migrate(
         Err(_) => return NS_ERROR_FAILURE,
     };
     let new_addr = std::net::SocketAddr::new(ip, new_local_port);
-
-    let state = match engine.quic_conns.get_mut(&conn_id) {
-        Some(s) => s,
-        None => return NS_ERROR_FAILURE,
-    };
 
     let new_socket = match UdpSocket::bind(new_addr) {
         Ok(s) => s,
@@ -1508,7 +1611,22 @@ pub extern "C" fn net_quic_migrate(
         return NS_ERROR_FAILURE;
     }
 
-    if engine.proactor.attach(new_socket.as_raw_fd()).is_err() {
+    let mut eng_state = match engine.state.lock() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_FAILURE,
+    };
+    let NetEngineState {
+        ref mut proactor,
+        ref mut quic_conns,
+        ..
+    } = *eng_state;
+
+    let state = match quic_conns.get_mut(&conn_id) {
+        Some(s) => s,
+        None => return NS_ERROR_FAILURE,
+    };
+
+    if proactor.attach(new_socket.as_raw_fd()).is_err() {
         return NS_ERROR_FAILURE;
     }
 
@@ -1733,5 +1851,120 @@ mod tests {
         }
 
         net_engine_destroy(engine);
+    }
+
+    #[test]
+    fn test_net_connect_tls_fails_closed_on_plaintext_peer() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind plaintext listener");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let engine = net_engine_create();
+        assert!(!engine.is_null());
+
+        let host = std::ffi::CString::new("127.0.0.1").unwrap();
+        let conn = net_connect_tls(engine, host.as_ptr(), port, true);
+        server.join().unwrap();
+
+        assert!(
+            conn.is_null(),
+            "net_connect_tls(use_tls=true) must fail closed instead of inserting a plaintext connection"
+        );
+        let eng_ref = unsafe { &*(engine as *const NetEngine) };
+        assert!(
+            eng_ref.state.lock().unwrap().connections.is_empty(),
+            "failed TLS connection must not be inserted into connections map"
+        );
+
+        net_engine_destroy(engine);
+    }
+
+    #[test]
+    fn test_net_get_metrics_does_not_reset_existing_fields() {
+        let mut engine = NetEngine::new().expect("engine init");
+        engine.metrics.total_packets_sent = 42;
+        engine.metrics.total_packets_received = 99;
+        engine.metrics.packet_loss_rate = 0.025;
+        engine.metrics.average_latency_ms = 14.5;
+        engine.metrics.jitter_ms = 1.75;
+        engine.metrics.throughput_mbps = 123.4;
+        engine.metrics.connection_quality_score = 88.0;
+
+        let handle = Box::into_raw(Box::new(engine)) as NetEngineHandle;
+        let ptr = net_get_metrics(handle);
+        assert!(!ptr.is_null());
+        unsafe {
+            assert_eq!((*ptr).total_packets_sent, 42);
+            assert_eq!((*ptr).total_packets_received, 99);
+            assert_eq!((*ptr).packet_loss_rate, 0.025);
+            assert_eq!((*ptr).average_latency_ms, 14.5);
+            assert_eq!((*ptr).jitter_ms, 1.75);
+            assert_eq!((*ptr).throughput_mbps, 123.4);
+            assert_eq!((*ptr).connection_quality_score, 88.0);
+        }
+        net_engine_destroy(handle);
+    }
+
+    #[test]
+    fn test_write_all_to_ring_drains_when_payload_exceeds_capacity() {
+        let mut backing = vec![0u8; 16];
+        let ring = Box::new(BodyRingDescriptor {
+            buffer_ptr: backing.as_mut_ptr(),
+            capacity: backing.len(),
+            _pad1: [0; 64],
+            head: AtomicU64::new(0),
+            _pad2: [0; 64],
+            tail: AtomicU64::new(0),
+            _pad3: [0; 48],
+            pause_fd: AtomicI32::new(-1),
+            futex_word: AtomicU32::new(0),
+            is_closed: AtomicBool::new(false),
+        });
+        let ring_ptr = &*ring as *const BodyRingDescriptor as usize;
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let expected_len = payload.len();
+
+        let reader = std::thread::spawn(move || {
+            let ring = unsafe { &*(ring_ptr as *const BodyRingDescriptor) };
+            let mut collected = Vec::with_capacity(expected_len);
+            while collected.len() < expected_len {
+                let avail = ring.available_read();
+                if avail > 0 {
+                    let tail = ring.tail.load(Ordering::Acquire);
+                    let tail_idx = (tail % ring.capacity as u64) as usize;
+                    let first = avail.min(ring.capacity - tail_idx);
+                    unsafe {
+                        collected.extend_from_slice(std::slice::from_raw_parts(
+                            ring.buffer_ptr.add(tail_idx),
+                            first,
+                        ));
+                        if avail > first {
+                            collected.extend_from_slice(std::slice::from_raw_parts(
+                                ring.buffer_ptr,
+                                avail - first,
+                            ));
+                        }
+                    }
+                    ring.tail.fetch_add(avail as u64, Ordering::Release);
+                    ring.signal_resume();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            collected
+        });
+
+        write_all_to_ring(&ring, payload);
+        let received = reader.join().unwrap();
+        assert_eq!(received.as_slice(), payload);
     }
 }

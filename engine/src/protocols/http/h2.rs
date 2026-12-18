@@ -522,20 +522,59 @@ impl<S: Read + Write> H2Session<S> {
                         format!("h2 HPACK decode error: {}", e)
                     })?;
 
-                    let mut status: u16 = 200;
+                    let mut status: Option<u16> = None;
                     let mut has_pseudo_header = false;
+                    let mut seen_regular_header = false;
+                    let mut invalid_initial_headers = false;
+                    let mut parsed_content_length: Option<u64> = None;
                     let mut headers_vec = Vec::with_capacity(decoded.len());
                     for h in decoded {
                         let name = String::from_utf8_lossy(&h.name).to_string();
                         let value = String::from_utf8_lossy(&h.value).to_string();
                         if name.starts_with(':') {
                             has_pseudo_header = true;
-                            if name == ":status" {
-                                if let Ok(code) = value.parse::<u16>() {
-                                    status = code;
+                            // RFC 9113 §8.3: pseudo-headers must precede regular
+                            // headers, responses may only carry `:status`, and
+                            // `:status` must appear exactly once as a 3-digit code
+                            // in 100..=599 (excluding 101 Switching Protocols).
+                            if seen_regular_header || name != ":status" || status.is_some() {
+                                invalid_initial_headers = true;
+                            } else if value.len() == 3 && value.bytes().all(|b| b.is_ascii_digit()) {
+                                match value.parse::<u16>() {
+                                    Ok(code) if (100..=599).contains(&code) && code != 101 => {
+                                        status = Some(code);
+                                    }
+                                    _ => invalid_initial_headers = true,
                                 }
+                            } else {
+                                invalid_initial_headers = true;
                             }
                         } else {
+                            seen_regular_header = true;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                for part in value.split(',') {
+                                    let token = part.trim_matches(|c| c == ' ' || c == '\t');
+                                    if token.is_empty()
+                                        || !token.bytes().all(|b| b.is_ascii_digit())
+                                    {
+                                        invalid_initial_headers = true;
+                                        break;
+                                    }
+                                    match token.parse::<u64>() {
+                                        Ok(len) => match parsed_content_length {
+                                            Some(prev) if prev != len => {
+                                                invalid_initial_headers = true;
+                                                break;
+                                            }
+                                            _ => parsed_content_length = Some(len),
+                                        },
+                                        Err(_) => {
+                                            invalid_initial_headers = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             headers_vec.push((name, value));
                         }
                     }
@@ -586,6 +625,23 @@ impl<S: Read + Write> H2Session<S> {
                             continue;
                         }
 
+                        let status = match status {
+                            Some(code) if !invalid_initial_headers => code,
+                            _ => {
+                                self.active_streams.remove(&stream_id);
+                                self.codec.remove_stream(stream_id);
+                                let _ = self
+                                    .stream
+                                    .write_all(&H2Codec::create_rst_stream(stream_id, 0x1));
+                                let _ = self.stream.flush();
+                                out.push(H2MuxEvent::StreamReset {
+                                    stream_id,
+                                    error_code: 0x1,
+                                });
+                                continue;
+                            }
+                        };
+
                         if (100..200).contains(&status) {
                             if end_stream {
                                 self.active_streams.remove(&stream_id);
@@ -613,9 +669,7 @@ impl<S: Read + Write> H2Session<S> {
                         // END_STREAM on HEADERS, or content-length: 0 (the
                         // HEADERS + 0-byte DATA(END_STREAM) form, mirroring
                         // the h1 client check in http/client.rs).
-                        let content_length_zero = headers_vec.iter().any(|(k, v)| {
-                            k.eq_ignore_ascii_case("content-length") && v.trim() == "0"
-                        });
+                        let content_length_zero = parsed_content_length == Some(0);
                         let is_no_body_response = st.is_head
                             || status == 204
                             || status == 304
@@ -687,12 +741,13 @@ impl<S: Read + Write> H2Session<S> {
                     }
 
                     if let Some(st) = self.active_streams.get_mut(&stream_id) {
+                        let mut decomp_failed = false;
                         if !data.is_empty() {
                             if let Some(ref mut dec) = st.decompressor {
                                 let mut decoded_buf = Vec::new();
-                                dec.feed(&data, |s| decoded_buf.extend_from_slice(s))
-                                    .map_err(|e| format!("h2 decompression error: {}", e))?;
-                                if !decoded_buf.is_empty() {
+                                if dec.feed(&data, |s| decoded_buf.extend_from_slice(s)).is_err() {
+                                    decomp_failed = true;
+                                } else if !decoded_buf.is_empty() {
                                     out.push(H2MuxEvent::Data {
                                         stream_id,
                                         data: decoded_buf,
@@ -706,11 +761,37 @@ impl<S: Read + Write> H2Session<S> {
                             }
                         }
 
+                        if decomp_failed {
+                            self.active_streams.remove(&stream_id);
+                            self.codec.remove_stream(stream_id);
+                            let _ = self
+                                .stream
+                                .write_all(&H2Codec::create_rst_stream(stream_id, 0x1));
+                            let _ = self.stream.flush();
+                            out.push(H2MuxEvent::StreamReset {
+                                stream_id,
+                                error_code: 0x1,
+                            });
+                            continue;
+                        }
+
                         if end_stream {
-                            if let Some(dec) = st.decompressor.take() {
+                            let decompressor = st.decompressor.take();
+                            self.active_streams.remove(&stream_id);
+                            self.codec.remove_stream(stream_id);
+                            if let Some(dec) = decompressor {
                                 let mut tail = Vec::new();
-                                dec.finish(|s| tail.extend_from_slice(s))
-                                    .map_err(|e| format!("h2 decompression finish error: {}", e))?;
+                                if dec.finish(|s| tail.extend_from_slice(s)).is_err() {
+                                    let _ = self
+                                        .stream
+                                        .write_all(&H2Codec::create_rst_stream(stream_id, 0x1));
+                                    let _ = self.stream.flush();
+                                    out.push(H2MuxEvent::StreamReset {
+                                        stream_id,
+                                        error_code: 0x1,
+                                    });
+                                    continue;
+                                }
                                 if !tail.is_empty() {
                                     out.push(H2MuxEvent::Data {
                                         stream_id,
@@ -718,8 +799,6 @@ impl<S: Read + Write> H2Session<S> {
                                     });
                                 }
                             }
-                            self.active_streams.remove(&stream_id);
-                            self.codec.remove_stream(stream_id);
                             out.push(H2MuxEvent::Complete { stream_id });
                         }
                     }
@@ -2576,5 +2655,234 @@ mod tests {
 
         drop(session);
         server_thread.join().expect("server join");
+    }
+
+    #[test]
+    fn test_h2_data_decompression_error_isolates_stream_with_rst() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind h2 server");
+        let addr = listener.local_addr().unwrap();
+        let (rst_tx, rst_rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut codec = H2Codec::new();
+            let mut enc = HpackEncoder::new();
+            let mut buf = [0u8; 8192];
+            let mut stream_ids = Vec::new();
+
+            while stream_ids.len() < 2 {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                for ev in codec.process(&buf[..n]).expect("server decode") {
+                    match ev {
+                        H2Event::Settings { ack: false, .. } => {
+                            conn.write_all(&H2Codec::create_settings()).unwrap();
+                            conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                            conn.flush().unwrap();
+                        }
+                        H2Event::Headers { stream_id, .. } => stream_ids.push(stream_id),
+                        _ => {}
+                    }
+                }
+            }
+            let (s1, s2) = (stream_ids[0], stream_ids[1]);
+
+            let mut batch = Vec::new();
+            // Stream 1: 200 OK gzip with corrupt DATA bytes
+            let s1_hdrs = enc.encode(&[
+                H2Header::new(":status", "200"),
+                H2Header::new("content-encoding", "gzip"),
+            ]);
+            batch.extend_from_slice(&H2Codec::create_headers_frame(s1, &s1_hdrs, false));
+            for f in H2Codec::create_data_frames(s1, b"not-valid-gzip-bytes", true, 16384) {
+                batch.extend_from_slice(&f);
+            }
+
+            // Stream 2: healthy plain response in the same connection
+            let s2_hdrs = enc.encode(&[H2Header::new(":status", "200")]);
+            batch.extend_from_slice(&H2Codec::create_headers_frame(s2, &s2_hdrs, false));
+            for f in H2Codec::create_data_frames(s2, b"healthy-sibling", true, 16384) {
+                batch.extend_from_slice(&f);
+            }
+
+            conn.write_all(&batch).unwrap();
+            conn.flush().unwrap();
+
+            loop {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                for ev in codec.process(&buf[..n]).expect("server decode rst") {
+                    if let H2Event::StreamReset { stream_id, error_code } = ev {
+                        let _ = rst_tx.send((stream_id, error_code));
+                        let _ = conn.shutdown(Shutdown::Both);
+                        return;
+                    }
+                }
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).expect("connect");
+        let mut session = H2Session::new(client_tcp).expect("H2Session::new");
+        let s1 = session
+            .submit_request(&HttpRequestOptions::new("GET", &format!("http://{}/bad-gzip", addr)))
+            .expect("submit s1");
+        let s2 = session
+            .submit_request(&HttpRequestOptions::new("GET", &format!("http://{}/ok", addr)))
+            .expect("submit s2");
+
+        let mut s1_reset = None;
+        let mut s2_body = Vec::new();
+        let mut s2_complete = false;
+
+        for _ in 0..50 {
+            let events = session
+                .drive_once()
+                .expect("DATA decompression error must not tear down the H2 connection");
+            for ev in events {
+                match ev {
+                    H2MuxEvent::StreamReset { stream_id, error_code } if stream_id == s1 => {
+                        s1_reset = Some(error_code);
+                    }
+                    H2MuxEvent::Data { stream_id, data } if stream_id == s2 => {
+                        s2_body.extend_from_slice(&data);
+                    }
+                    H2MuxEvent::Complete { stream_id } if stream_id == s2 => {
+                        s2_complete = true;
+                    }
+                    _ => {}
+                }
+            }
+            if s1_reset.is_some() && s2_complete {
+                break;
+            }
+        }
+
+        assert_eq!(s1_reset, Some(0x1));
+        assert!(s2_complete);
+        assert_eq!(s2_body, b"healthy-sibling");
+        assert_eq!(rst_rx.recv_timeout(Duration::from_secs(3)).unwrap(), (s1, 0x1));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_h2_initial_headers_validation_resets_malformed_responses() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let cases: Vec<Vec<H2Header>> = vec![
+            // Missing :status
+            vec![H2Header::new("content-type", "text/plain")],
+            // :status 101 rejected in HTTP/2
+            vec![H2Header::new(":status", "101")],
+            // Duplicate :status
+            vec![H2Header::new(":status", "200"), H2Header::new(":status", "200")],
+            // Unexpected pseudo-header in response
+            vec![H2Header::new(":status", "200"), H2Header::new(":method", "GET")],
+            // Pseudo-header after regular header
+            vec![H2Header::new("x-foo", "bar"), H2Header::new(":status", "200")],
+            // Conflicting content-length headers
+            vec![
+                H2Header::new(":status", "200"),
+                H2Header::new("content-length", "5"),
+                H2Header::new("content-length", "10"),
+            ],
+        ];
+        let num_cases = cases.len();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind h2 server");
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut codec = H2Codec::new();
+            let mut enc = HpackEncoder::new();
+            let mut buf = [0u8; 8192];
+            let mut stream_ids = Vec::new();
+
+            while stream_ids.len() < num_cases {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                for ev in codec.process(&buf[..n]).expect("server decode") {
+                    match ev {
+                        H2Event::Settings { ack: false, .. } => {
+                            conn.write_all(&H2Codec::create_settings()).unwrap();
+                            conn.write_all(&H2Codec::create_settings_ack()).unwrap();
+                            conn.flush().unwrap();
+                        }
+                        H2Event::Headers { stream_id, .. } => stream_ids.push(stream_id),
+                        _ => {}
+                    }
+                }
+            }
+
+            let mut batch = Vec::new();
+            for (sid, hdrs) in stream_ids.iter().zip(cases.iter()) {
+                let block = enc.encode(hdrs);
+                batch.extend_from_slice(&H2Codec::create_headers_frame(*sid, &block, true));
+            }
+            conn.write_all(&batch).unwrap();
+            conn.flush().unwrap();
+
+            let mut rst_count = 0usize;
+            while rst_count < num_cases {
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                for ev in codec.process(&buf[..n]).expect("server decode rst") {
+                    if let H2Event::StreamReset { error_code, .. } = ev {
+                        assert_eq!(error_code, 0x1);
+                        rst_count += 1;
+                    }
+                }
+            }
+            assert_eq!(rst_count, num_cases);
+            let _ = conn.shutdown(Shutdown::Both);
+        });
+
+        let client_tcp = TcpStream::connect(addr).expect("connect");
+        let mut session = H2Session::new(client_tcp).expect("H2Session::new");
+        let mut submitted = Vec::new();
+        for i in 0..num_cases {
+            let sid = session
+                .submit_request(&HttpRequestOptions::new("GET", &format!("http://{}/case-{}", addr, i)))
+                .expect("submit");
+            submitted.push(sid);
+        }
+
+        let mut reset_ids = Vec::new();
+        for _ in 0..50 {
+            let events = session.drive_once().expect("drive_once");
+            for ev in events {
+                match ev {
+                    H2MuxEvent::StreamReset { stream_id, error_code } => {
+                        assert_eq!(error_code, 0x1);
+                        reset_ids.push(stream_id);
+                    }
+                    H2MuxEvent::Headers { stream_id, .. } => {
+                        panic!("malformed stream {} must not dispatch Headers", stream_id);
+                    }
+                    _ => {}
+                }
+            }
+            if reset_ids.len() == num_cases {
+                break;
+            }
+        }
+
+        reset_ids.sort_unstable();
+        submitted.sort_unstable();
+        assert_eq!(reset_ids, submitted);
+        server.join().unwrap();
     }
 }

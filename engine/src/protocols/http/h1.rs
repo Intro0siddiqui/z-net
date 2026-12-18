@@ -100,7 +100,8 @@ impl Http1ResponseParser {
 
                             for h in resp.headers.iter() {
                                 let name = h.name.to_string();
-                                let val = String::from_utf8_lossy(h.value).trim().to_string();
+                                let raw_val = String::from_utf8_lossy(h.value);
+                                let val = raw_val.trim().to_string();
 
                                 if name.eq_ignore_ascii_case("transfer-encoding") && val.to_ascii_lowercase().contains("chunked") {
                                     is_chunked = true;
@@ -108,11 +109,12 @@ impl Http1ResponseParser {
                                     // RFC 9110 §8.6: a Content-Length value may be a
                                     // comma-separated list, and repeated headers are
                                     // equivalent to one list. Every value must parse
-                                    // strictly and all values must agree; conflicting
-                                    // or invalid values are a smuggling risk, so reject
-                                    // instead of silently overwriting/ignoring.
-                                    for part in val.split(',') {
-                                        let part = part.trim();
+                                    // strictly (trimming only HTTP OWS: SP / HTAB) and
+                                    // all values must agree; conflicting or invalid
+                                    // values are a smuggling risk, so reject instead
+                                    // of silently overwriting/ignoring.
+                                    for part in raw_val.split(',') {
+                                        let part = part.trim_matches(|c| c == ' ' || c == '\t');
                                         // RFC 9110 §8.6 grammar is 1*DIGIT: reject
                                         // empty, signed ("+5"), and any other
                                         // non-digit form even if usize parsing
@@ -164,6 +166,12 @@ impl Http1ResponseParser {
                             // RFC 9110 §15.2.2: 101 Switching Protocols upgrades the connection to a
                             // different protocol, so it must never be returned to the HTTP/1.1 keep-alive pool.
                             if status == 101 {
+                                self.keep_alive = false;
+                            }
+
+                            // RFC 9112 §6.3: A response carrying both Transfer-Encoding: chunked
+                            // and Content-Length is a framing-ambiguity risk; disable keep-alive.
+                            if is_chunked && content_length.is_some() {
                                 self.keep_alive = false;
                             }
 
@@ -374,11 +382,16 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 /// 443 for https), otherwise `host:port`. IPv6 hosts must already be
 /// bracketed, as `Url::host_str` returns them.
 pub fn host_authority(host: &str, port: u16, is_tls: bool) -> String {
+    let formatted_host = if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
     let default_port = if is_tls { 443 } else { 80 };
     if port == default_port {
-        host.to_string()
+        formatted_host
     } else {
-        format!("{}:{}", host, port)
+        format!("{}:{}", formatted_host, port)
     }
 }
 
@@ -684,9 +697,17 @@ mod tests {
         let mut parser = Http1ResponseParser::new();
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         let events = parser.feed(raw).expect("parse chunked over CL: 0");
-        assert!(matches!(events[0], Http1FeedResult::HeadersParsed { status_code: 200, is_chunked: true, .. }));
+        assert!(matches!(
+            events[0],
+            Http1FeedResult::HeadersParsed {
+                status_code: 200,
+                is_chunked: true,
+                keep_alive: false,
+                ..
+            }
+        ));
         assert_eq!(events[1], Http1FeedResult::BodyData(b"hello".to_vec()));
-        assert_eq!(events[2], Http1FeedResult::Complete { keep_alive: true });
+        assert_eq!(events[2], Http1FeedResult::Complete { keep_alive: false });
     }
 
     #[test]
@@ -809,5 +830,33 @@ mod tests {
         }
         assert_eq!(events[1], Http1FeedResult::Complete { keep_alive: false });
         assert!(parser.unexpected_eof_reason().is_none());
+    }
+
+    #[test]
+    fn test_h1_content_length_trims_only_http_ows() {
+        let mut parser = Http1ResponseParser::new();
+        let ok_raw = b"HTTP/1.1 200 OK\r\nContent-Length: \t 5 \t\r\n\r\nhello";
+        let events = parser.feed(ok_raw).expect("OWS around Content-Length must be accepted");
+        assert_eq!(events[1], Http1FeedResult::BodyData(b"hello".to_vec()));
+
+        // Vertical tab (0x0b) and form feed (0x0c) are NOT HTTP OWS and must be rejected.
+        for bad in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: \x0b5\r\n\r\nhello".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\x0c\r\n\r\nhello".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, \x0b5\r\n\r\nhello".as_slice(),
+        ] {
+            let mut p = Http1ResponseParser::new();
+            assert!(p.feed(bad).is_err(), "non-OWS whitespace in Content-Length must be rejected");
+        }
+    }
+
+    #[test]
+    fn test_host_authority_brackets_bare_ipv6_literals() {
+        assert_eq!(host_authority("::1", 80, false), "[::1]");
+        assert_eq!(host_authority("::1", 8080, false), "[::1]:8080");
+        assert_eq!(host_authority("2001:db8::1", 443, true), "[2001:db8::1]");
+        assert_eq!(host_authority("2001:db8::1", 8443, true), "[2001:db8::1]:8443");
+        assert_eq!(host_authority("[::1]", 80, false), "[::1]");
+        assert_eq!(host_authority("[::1]", 8080, false), "[::1]:8080");
     }
 }
