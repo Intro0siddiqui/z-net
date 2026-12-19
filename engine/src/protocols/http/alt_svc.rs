@@ -4,9 +4,38 @@
 //! and provides seamless discovery for HTTP/3 upgrades.
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
+/// Upper bound for `Alt-Svc` max-age (`ma=`) to prevent `Instant`/`SystemTime`
+/// overflow panics on untrusted values such as `ma=18446744073709551615`.
+const MAX_ALT_SVC_AGE_SECS: u64 = 30 * 24 * 3600; // 30 days
+
+/// Maximum size of the on-disk persistence file (`alt-svc.tsv`) read on startup.
+const MAX_PERSIST_FILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
+
+/// Maximum distinct origin keys tracked in memory / on disk.
+const MAX_TRACKED_ORIGINS: usize = 4096;
+
+/// Maximum alternative entries tracked per origin.
+const MAX_ENTRIES_PER_ORIGIN: usize = 8;
+
+/// Process-wide sequence counter for collision-free atomic temp files.
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true iff `s` is a non-empty printable ASCII token with no whitespace
+/// or control characters (`\t`, `\r`, `\n`, NUL, DEL, etc.), preventing TSV
+/// delimiter / newline injection into `alt-svc.tsv`.
+fn is_valid_tsv_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b > 0x20 && b < 0x7f)
+}
 
 /// A parsed Alt-Svc alternative endpoint entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +59,13 @@ pub struct AltSvcRegistry {
     entries: Mutex<HashMap<String, Vec<AltSvcEntry>>>,
     broken_origins: Mutex<HashMap<String, BrokenOriginState>>,
     /// Optional on-disk persistence file (TSV). When set, unexpired entries
-    /// are saved on every mutation and loaded on `set_persist_path`, so
-    /// Alt-Svc HTTP/3 upgrades survive browser restarts (bounded by `ma`).
+    /// are saved on every mutation (including across restarts regardless of
+    /// RFC 7838 `persist=1`, matching browser behavior since `persist=1` only
+    /// governs network-interface changes) and loaded on `set_persist_path`,
+    /// bounded by `MAX_ALT_SVC_AGE_SECS`.
     persist_path: Mutex<Option<PathBuf>>,
+    /// Serializes on-disk temp-file write + rename across concurrent callers.
+    persist_write_lock: Mutex<()>,
 }
 
 impl Default for AltSvcRegistry {
@@ -47,6 +80,7 @@ impl AltSvcRegistry {
             entries: Mutex::new(HashMap::new()),
             broken_origins: Mutex::new(HashMap::new()),
             persist_path: Mutex::new(None),
+            persist_write_lock: Mutex::new(()),
         }
     }
 
@@ -77,9 +111,31 @@ impl AltSvcRegistry {
         let Some(path) = path else {
             return;
         };
-        let Ok(content) = std::fs::read_to_string(&path) else {
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW);
+
+        let Ok(file) = opts.open(&path) else {
             return;
         };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        if !meta.is_file() {
+            return;
+        }
+
+        let mut content = String::new();
+        if file
+            .take(MAX_PERSIST_FILE_BYTES)
+            .read_to_string(&mut content)
+            .is_err()
+        {
+            return;
+        }
+
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -88,29 +144,52 @@ impl AltSvcRegistry {
         let mut loaded: HashMap<String, Vec<AltSvcEntry>> = HashMap::new();
         for line in content.lines() {
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() < 6 {
+            if f.len() != 6 {
+                continue;
+            }
+            if !is_valid_tsv_token(f[0])
+                || !is_valid_tsv_token(f[1])
+                || !is_valid_tsv_token(f[2])
+            {
                 continue;
             }
             let Ok(port) = f[3].parse::<u16>() else { continue };
+            if port == 0 {
+                continue;
+            }
             let Ok(expires_unix) = f[4].parse::<u64>() else { continue };
             if expires_unix <= now_unix {
                 continue;
             }
-            loaded.entry(f[0].to_string()).or_default().push(AltSvcEntry {
+            let remaining = (expires_unix - now_unix).min(MAX_ALT_SVC_AGE_SECS);
+            let Some(expires_at) = now.checked_add(Duration::from_secs(remaining)) else {
+                continue;
+            };
+            if !loaded.contains_key(f[0]) && loaded.len() >= MAX_TRACKED_ORIGINS {
+                continue;
+            }
+            let list = loaded.entry(f[0].to_string()).or_default();
+            if list.len() >= MAX_ENTRIES_PER_ORIGIN {
+                continue;
+            }
+            list.push(AltSvcEntry {
                 alpn: f[1].to_string(),
                 host: f[2].to_string(),
                 port,
-                expires_at: now + Duration::from_secs(expires_unix - now_unix),
+                expires_at,
                 persist: f[5] == "1",
             });
         }
         if let Ok(mut lock) = self.entries.lock() {
             for (key, mut list) in loaded {
+                if !lock.contains_key(&key) && lock.len() >= MAX_TRACKED_ORIGINS {
+                    break;
+                }
                 let slot = lock.entry(key).or_default();
                 for entry in list.drain(..) {
                     if let Some(existing) = slot.iter_mut().find(|e| e.alpn == entry.alpn) {
                         *existing = entry;
-                    } else {
+                    } else if slot.len() < MAX_ENTRIES_PER_ORIGIN {
                         slot.push(entry);
                     }
                 }
@@ -119,6 +198,10 @@ impl AltSvcRegistry {
     }
 
     fn save_persisted(&self) {
+        let _write_guard = match self.persist_write_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
         let path = match self.persist_path.lock() {
             Ok(slot) => slot.clone(),
             Err(_) => None,
@@ -126,6 +209,11 @@ impl AltSvcRegistry {
         let Some(path) = path else {
             return;
         };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
         let now = Instant::now();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -134,27 +222,59 @@ impl AltSvcRegistry {
         let mut out = String::new();
         if let Ok(lock) = self.entries.lock() {
             for (key, list) in lock.iter() {
+                if !is_valid_tsv_token(key) {
+                    continue;
+                }
                 for e in list {
-                    if e.expires_at <= now {
+                    if e.expires_at <= now
+                        || e.port == 0
+                        || !is_valid_tsv_token(&e.alpn)
+                        || !is_valid_tsv_token(&e.host)
+                    {
                         continue;
                     }
-                    let remaining = e.expires_at.duration_since(now).as_secs();
+                    let remaining = e
+                        .expires_at
+                        .duration_since(now)
+                        .as_secs()
+                        .min(MAX_ALT_SVC_AGE_SECS);
                     out.push_str(&format!(
                         "{}\t{}\t{}\t{}\t{}\t{}\n",
                         key,
                         e.alpn,
                         e.host,
                         e.port,
-                        now_unix + remaining,
+                        now_unix.saturating_add(remaining),
                         if e.persist { 1 } else { 0 }
                     ));
                 }
             }
         }
-        // Write-then-rename so a crash mid-write cannot corrupt the file.
-        let tmp = path.with_extension("tsv.tmp");
-        if std::fs::write(&tmp, out).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        // Write to a unique, private (0600), non-symlink temp file, sync, then rename
+        // so crashes or concurrent writers cannot corrupt or leak the file.
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("alt-svc.tsv");
+        let tmp_name = format!("{}.tmp.{}.{}", file_name, std::process::id(), seq);
+        let tmp = path.with_file_name(tmp_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+
+        let write_ok = opts.open(&tmp).and_then(|mut f| {
+            f.write_all(out.as_bytes())?;
+            f.sync_all()
+        });
+        if write_ok.is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -166,6 +286,7 @@ impl AltSvcRegistry {
         if let Ok(mut lock) = self.broken_origins.lock() {
             lock.clear();
         }
+        self.save_persisted();
     }
 
     /// Mark an origin (`host:port`) as broken for HTTP/3 with exponential backoff
@@ -202,6 +323,9 @@ impl AltSvcRegistry {
     /// - `h3=":443"; ma=86400; persist=1`
     /// - Comma-separated alternatives: `h3=":443"; ma=86400, h3-29=":443"; ma=3600`
     pub fn insert(&self, origin_host: &str, origin_port: u16, header_val: &str) {
+        if !is_valid_tsv_token(origin_host) || origin_port == 0 {
+            return;
+        }
         let key = format!("{}:{}", origin_host.to_ascii_lowercase(), origin_port);
         let header_val = header_val.trim();
 
@@ -218,26 +342,48 @@ impl AltSvcRegistry {
             return;
         }
 
+        let mut modified = false;
         if let Ok(mut lock) = self.entries.lock() {
-            let list = lock.entry(key).or_insert_with(Vec::new);
-            for new_entry in parsed_entries {
-                // If an entry for the same ALPN already exists, update it, otherwise append.
-                if let Some(existing) = list.iter_mut().find(|e| e.alpn == new_entry.alpn) {
-                    *existing = new_entry;
-                } else {
-                    list.push(new_entry);
+            let now = Instant::now();
+            if !lock.contains_key(&key) && lock.len() >= MAX_TRACKED_ORIGINS {
+                // Evict expired origins before refusing a new one.
+                lock.retain(|_, list| {
+                    list.retain(|e| e.expires_at > now);
+                    !list.is_empty()
+                });
+            }
+            if lock.contains_key(&key) || lock.len() < MAX_TRACKED_ORIGINS {
+                let list = lock.entry(key).or_insert_with(Vec::new);
+                list.retain(|e| e.expires_at > now);
+                for new_entry in parsed_entries {
+                    // If an entry for the same ALPN already exists, update it, otherwise append up to cap.
+                    if let Some(existing) = list.iter_mut().find(|e| e.alpn == new_entry.alpn) {
+                        *existing = new_entry;
+                        modified = true;
+                    } else if list.len() < MAX_ENTRIES_PER_ORIGIN {
+                        list.push(new_entry);
+                        modified = true;
+                    }
                 }
             }
         }
-        self.save_persisted();
+        if modified {
+            self.save_persisted();
+        }
     }
 
     /// Parse one or more comma-separated Alt-Svc directives.
     pub fn parse_header(origin_host: &str, origin_port: u16, header_val: &str) -> Vec<AltSvcEntry> {
         let mut results = Vec::new();
+        if !is_valid_tsv_token(origin_host) || origin_port == 0 {
+            return results;
+        }
         let now = Instant::now();
 
         for directive in header_val.split(',') {
+            if results.len() >= MAX_ENTRIES_PER_ORIGIN {
+                break;
+            }
             let part = directive.trim();
             if part.is_empty() || part.eq_ignore_ascii_case("clear") {
                 continue;
@@ -250,6 +396,9 @@ impl AltSvcRegistry {
             };
 
             let alpn = part[..eq_idx].trim().to_string();
+            if !is_valid_tsv_token(&alpn) {
+                continue;
+            }
             let remainder = part[eq_idx + 1..].trim();
 
             let (alt_authority, params_str) = if remainder.starts_with('"') {
@@ -281,6 +430,10 @@ impl AltSvcRegistry {
                 (origin_host.to_string(), origin_port)
             };
 
+            if !is_valid_tsv_token(&target_host) || target_port == 0 {
+                continue;
+            }
+
             // Parse parameters: ma=<seconds>, persist=1
             let mut max_age_secs: u64 = 86400; // default 24h per RFC 7838
             let mut persist = false;
@@ -289,7 +442,7 @@ impl AltSvcRegistry {
                 let p = param.trim();
                 if let Some(rest) = p.strip_prefix("ma=") {
                     if let Ok(secs) = rest.trim().parse::<u64>() {
-                        max_age_secs = secs;
+                        max_age_secs = secs.min(MAX_ALT_SVC_AGE_SECS);
                     }
                 } else if let Some(rest) = p.strip_prefix("persist=") {
                     if rest.trim() == "1" {
@@ -298,7 +451,9 @@ impl AltSvcRegistry {
                 }
             }
 
-            let expires_at = now + Duration::from_secs(max_age_secs);
+            let Some(expires_at) = now.checked_add(Duration::from_secs(max_age_secs)) else {
+                continue;
+            };
 
             results.push(AltSvcEntry {
                 alpn,
@@ -358,6 +513,13 @@ mod tests {
         assert_eq!(first.get_h3_target("example.com", 443), Some(("example.com".to_string(), 8443)));
         assert!(path.exists(), "persist file should be written on insert");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "persist file must be 0600");
+        }
+
         // A fresh registry (browser restart) loads the saved entry.
         let second = AltSvcRegistry::new();
         second.set_persist_path(path.clone());
@@ -369,10 +531,57 @@ mod tests {
         third.set_persist_path(path.clone());
         assert_eq!(third.get_h3_target("example.com", 443), None);
 
+        // `AltSvcRegistry::clear()` also persists the clear to disk.
+        third.insert("example.com", 443, "h3=\":8443\"; ma=3600");
+        third.clear();
+        let fourth = AltSvcRegistry::new();
+        fourth.set_persist_path(path.clone());
+        assert_eq!(fourth.get_h3_target("example.com", 443), None);
+
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
+    fn test_parse_clamps_huge_max_age_without_panic() {
+        let before = Instant::now();
+        let entries = AltSvcRegistry::parse_header(
+            "example.com",
+            443,
+            "h3=\":443\"; ma=18446744073709551615",
+        );
+        assert_eq!(entries.len(), 1);
+        let rem = entries[0].expires_at.saturating_duration_since(before);
+        assert!(
+            rem <= Duration::from_secs(MAX_ALT_SVC_AGE_SECS + 5),
+            "ma should be clamped to MAX_ALT_SVC_AGE_SECS"
+        );
+    }
+
+    #[test]
+    fn test_parse_rejects_tsv_injection_and_port_zero() {
+        // Tab / newline / control characters in host or ALPN must be rejected.
+        assert!(AltSvcRegistry::parse_header(
+            "example.com",
+            443,
+            "h3=\"evil.com\tinjected:443\"; ma=3600"
+        )
+        .is_empty());
+        assert!(AltSvcRegistry::parse_header(
+            "example.com",
+            443,
+            "h3\tinj=\":443\"; ma=3600"
+        )
+        .is_empty());
+        assert!(AltSvcRegistry::parse_header(
+            "example.com",
+            443,
+            "h3=\"evil.com\nfake.com:443\th3\tbad\t443\t9999999999\t1:443\"; ma=3600"
+        )
+        .is_empty());
+        assert!(AltSvcRegistry::parse_header("example.com", 443, "h3=\":0\"; ma=3600").is_empty());
+        assert!(AltSvcRegistry::parse_header("bad\thost", 443, "h3=\":443\"; ma=3600").is_empty());
+    }
+
     #[test]
     fn test_parse_simple_h3_alt_svc() {
         let entries = AltSvcRegistry::parse_header("example.com", 443, "h3=\":443\"; ma=86400");
