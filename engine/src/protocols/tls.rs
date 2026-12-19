@@ -220,6 +220,7 @@ impl BoringTlsConfig {
         builder.set_grease_enabled(true);
         builder.set_permute_extensions(self.profile == TlsFingerprintProfile::Chrome);
         let _ = builder.set_curves_list("X25519MLKEM768:X25519Kyber768Draft00:X25519:P-256:P-384");
+        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
         let _ = builder.set_alpn_protos(b"\x02h3");
         Ok(builder)
     }
@@ -230,6 +231,7 @@ impl BoringTlsConfig {
         let mut config =
             quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ssl_ctx)
                 .map_err(|e| format!("quiche::Config failed: {:?}", e))?;
+        config.verify_peer(true);
         config
             .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
             .map_err(|e| format!("quiche ALPN failed: {:?}", e))?;
@@ -583,5 +585,19 @@ mod tests {
         assert_eq!(fallback.get("fallback.test"), Some(vec![1, 2, 3, 4]));
     }
 
-
+    #[test]
+    fn test_quic_ssl_context_enables_peer_verification() {
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let cfg = BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store)
+            .expect("BoringTlsConfig init");
+        let builder = cfg
+            .build_quic_ssl_context_builder()
+            .expect("build_quic_ssl_context_builder");
+        let ctx = builder.build();
+        assert!(
+            ctx.verify_mode().contains(boring::ssl::SslVerifyMode::PEER),
+            "QUIC SSL context must enable SslVerifyMode::PEER by default"
+        );
+        let _quiche_cfg = cfg.build_quiche_config().expect("build_quiche_config");
+    }
 }
