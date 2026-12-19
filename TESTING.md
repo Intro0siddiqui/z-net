@@ -4,7 +4,7 @@ z-net has two primary test suites: the Zig module tests wired into `build.zig`, 
 
 ## Prerequisites
 
-- **Zig**: `0.16.0`
+- **Zig**: `0.17.1`
 - **Rust**: Toolchain supporting `rust-version = "1.99"` (as specified in `engine/Cargo.toml`)
 
 ## Running Tests

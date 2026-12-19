@@ -1,5 +1,5 @@
 //! z_policy - CORS Handler
-//! 
+//!
 //! Cross-Origin Resource Sharing (CORS) request/response handler
 //! that integrates with the Policy Engine for browser compatibility.
 
@@ -25,11 +25,11 @@ pub const CORSMethod = enum {
     HEAD,
     CONNECT,
     TRACE,
-    
+
     pub fn fromString(method: []const u8) CORSMethod {
-        inline for (@typeInfo(CORSMethod).@"enum".fields) |field| {
-            if (std.ascii.eqlIgnoreCase(method, field.name)) {
-                return @field(CORSMethod, field.name);
+        inline for (@typeInfo(CORSMethod).@"enum".field_names) |field_name| {
+            if (std.ascii.eqlIgnoreCase(method, field_name)) {
+                return @field(CORSMethod, field_name);
             }
         }
         return .GET;
@@ -39,7 +39,7 @@ pub const CORSMethod = enum {
 pub const CORSHeader = struct {
     name: []const u8,
     value: []const u8,
-    
+
     pub fn init(name: []const u8, value: []const u8) CORSHeader {
         return CORSHeader{
             .name = name,
@@ -56,7 +56,7 @@ pub const CORSOptions = struct {
     max_age: i32,
     origin: []const u8,
     expose_headers: std.ArrayListUnmanaged([]const u8) = .empty,
-    
+
     pub fn init(allocator: Allocator) CORSOptions {
         return CORSOptions{
             .allocator = allocator,
@@ -68,21 +68,21 @@ pub const CORSOptions = struct {
             .expose_headers = .empty,
         };
     }
-    
+
     pub fn deinit(self: *CORSOptions) void {
         self.methods.deinit(self.allocator);
         self.headers.deinit(self.allocator);
         self.expose_headers.deinit(self.allocator);
     }
-    
+
     pub fn addMethod(self: *CORSOptions, method: CORSMethod) void {
         self.methods.append(self.allocator, method) catch {};
     }
-    
+
     pub fn addHeader(self: *CORSOptions, header: []const u8) void {
         self.headers.append(self.allocator, header) catch {};
     }
-    
+
     pub fn addExposeHeader(self: *CORSOptions, header: []const u8) void {
         self.expose_headers.append(self.allocator, header) catch {};
     }
@@ -93,7 +93,7 @@ pub const CORSPreflightRequest = struct {
     origin: []const u8,
     method: CORSMethod,
     headers: std.ArrayListUnmanaged([]const u8) = .empty,
-    
+
     pub fn init(allocator: Allocator) CORSPreflightRequest {
         return CORSPreflightRequest{
             .allocator = allocator,
@@ -102,7 +102,7 @@ pub const CORSPreflightRequest = struct {
             .headers = .empty,
         };
     }
-    
+
     pub fn deinit(self: *CORSPreflightRequest) void {
         self.headers.deinit(self.allocator);
     }
@@ -116,7 +116,7 @@ pub const CORSPreflightResponse = struct {
     allow_credentials: bool,
     max_age: i32,
     vary: ?[]const u8,
-    
+
     pub fn init(allocator: Allocator) CORSPreflightResponse {
         return CORSPreflightResponse{
             .allocator = allocator,
@@ -128,7 +128,7 @@ pub const CORSPreflightResponse = struct {
             .vary = null,
         };
     }
-    
+
     pub fn deinit(self: *CORSPreflightResponse) void {
         self.allow_methods.deinit(self.allocator);
         self.allow_headers.deinit(self.allocator);
@@ -164,12 +164,12 @@ pub const CORSHangler = struct {
     allowed_origins: StringHashMap(bool),
     allowed_methods: StringHashMap(bool),
     allowed_headers: StringHashMap(bool),
-    
+
     const PreflightCacheKey = struct {
         origin: []const u8,
         method: []const u8,
         headers_hash: u64,
-        
+
         pub fn hash(self: PreflightCacheKey) u64 {
             var hasher = std.hash.Wyhash.init(0);
             hasher.update(self.origin);
@@ -177,14 +177,14 @@ pub const CORSHangler = struct {
             hasher.update(&std.mem.toBytes(self.headers_hash));
             return hasher.final();
         }
-        
+
         pub fn eql(self: PreflightCacheKey, other: PreflightCacheKey) bool {
             return std.mem.eql(u8, self.origin, other.origin) and
-                   std.mem.eql(u8, self.method, other.method) and
-                   self.headers_hash == other.headers_hash;
+                std.mem.eql(u8, self.method, other.method) and
+                self.headers_hash == other.headers_hash;
         }
     };
-    
+
     pub fn init(allocator: Allocator) CORSHangler {
         return CORSHangler{
             .allocator = allocator,
@@ -194,7 +194,7 @@ pub const CORSHangler = struct {
             .allowed_headers = StringHashMap(bool).init(allocator),
         };
     }
-    
+
     pub fn deinit(self: *CORSHangler) void {
         var cache_iter = self.preflight_cache.valueIterator();
         while (cache_iter.next()) |response| {
@@ -205,73 +205,73 @@ pub const CORSHangler = struct {
         self.allowed_methods.deinit();
         self.allowed_headers.deinit();
     }
-    
+
     /// Handle CORS preflight request (OPTIONS)
     pub fn handlePreflight(self: *CORSHangler, request: CORSPreflightRequest) !CORSPreflightResponse {
         const origin = request.origin;
         const method = @tagName(request.method);
-        
+
         // Check if origin is allowed
         if (!(self.allowed_origins.get(origin) orelse false)) {
             return CORSError.OriginMismatch;
         }
-        
+
         // Check if method is allowed
         if (!(self.allowed_methods.get(method) orelse false)) {
             return CORSError.MethodNotAllowed;
         }
-        
+
         // Check if headers are allowed
         for (request.headers.items) |header| {
             if (!(self.allowed_headers.get(header) orelse false)) {
                 return CORSError.HeaderNotAllowed;
             }
         }
-        
+
         // Check cache
         const cache_key = self.createCacheKey(origin, method, request.headers);
         if (self.preflight_cache.get(cache_key)) |cached_response| {
             return cached_response;
         }
-        
+
         // Create response
         var response = CORSPreflightResponse.init(self.allocator);
         response.allow_origin = origin;
-        
+
         // Copy allowed methods
         var allowed_methods_iter = self.allowed_methods.keyIterator();
         while (allowed_methods_iter.next()) |allowed_method| {
             const method_enum = CORSMethod.fromString(allowed_method.*);
             response.allow_methods.append(self.allocator, method_enum) catch {};
         }
-        
+
         // Copy allowed headers
         var allowed_headers_iter = self.allowed_headers.keyIterator();
         while (allowed_headers_iter.next()) |allowed_header| {
             response.allow_headers.append(self.allocator, allowed_header.*) catch {};
         }
-        
+
         response.allow_credentials = true; // Configurable
         response.max_age = 86400; // 24 hours
         response.vary = "Origin";
-        
+
         // Cache response
         self.preflight_cache.put(cache_key, response) catch {};
-        
+
         return response;
     }
-    
+
     /// Handle CORS actual request
     pub fn handleActualRequest(self: *CORSHangler, origin: []const u8, request_headers: StringHashMap([]const u8)) !ValidationResult {
         var result = ValidationResult.init(self.allocator);
-        
+
         // Check origin
         if (!(self.allowed_origins.get(origin) orelse false)) {
             result.allowed = false;
             result.reason = "Origin not allowed by CORS";
             return result;
         }
-        
+
         // Check for credentials
         const credentials_header = request_headers.get("Access-Control-Request-Credentials");
         if (credentials_header) |creds| {
@@ -282,7 +282,7 @@ pub const CORSHangler = struct {
         } else {
             result.headers.put("Access-Control-Allow-Origin", origin) catch {};
         }
-        
+
         // Add expose headers
         var expose_iter = self.allowed_headers.keyIterator();
         while (expose_iter.next()) |expose_header| {
@@ -291,36 +291,36 @@ pub const CORSHangler = struct {
                 result.headers.put("Access-Control-Expose-Headers", expose_header.*) catch {};
             }
         }
-        
+
         result.allowed = true;
         result.reason = "CORS actual request allowed";
-        
+
         return result;
     }
-    
+
     /// Check if request is a CORS preflight
     pub fn isPreflightRequest(self: *CORSHangler, method: []const u8, headers: StringHashMap([]const u8)) bool {
         _ = self;
         if (!std.ascii.eqlIgnoreCase(method, "OPTIONS")) {
             return false;
         }
-        
-        return headers.contains("Origin") and 
-               (headers.contains("Access-Control-Request-Method") or
+
+        return headers.contains("Origin") and
+            (headers.contains("Access-Control-Request-Method") or
                 headers.contains("Access-Control-Request-Headers"));
     }
-    
+
     /// Extract preflight request from HTTP request
     pub fn extractPreflightRequest(self: *CORSHangler, method: []const u8, headers: StringHashMap([]const u8)) !CORSPreflightRequest {
         _ = method;
         const origin = headers.get("Origin") orelse return CORSError.PreflightFailed;
         const request_method = headers.get("Access-Control-Request-Method") orelse return CORSError.PreflightFailed;
         const request_headers = headers.get("Access-Control-Request-Headers");
-        
+
         var preflight = CORSPreflightRequest.init(self.allocator);
         preflight.origin = origin;
         preflight.method = CORSMethod.fromString(request_method);
-        
+
         if (request_headers) |headers_str| {
             // Parse comma-separated headers
             var header_iter = std.mem.splitScalar(u8, headers_str, ',');
@@ -329,117 +329,117 @@ pub const CORSHangler = struct {
                 preflight.headers.append(self.allocator, trimmed_header) catch {};
             }
         }
-        
+
         return preflight;
     }
-    
+
     /// Generate CORS response headers
     pub fn generateCORSHeaders(self: *CORSHangler, origin: []const u8, allow_credentials: bool) StringHashMap([]const u8) {
         var headers = StringHashMap([]const u8).init(self.allocator);
-        
+
         headers.put("Access-Control-Allow-Origin", origin) catch {};
-        
+
         if (allow_credentials) {
             headers.put("Access-Control-Allow-Credentials", "true") catch {};
         }
-        
+
         // Add allowed methods
         var methods_list = std.ArrayListUnmanaged([]const u8){};
         var methods_iter = self.allowed_methods.keyIterator();
         while (methods_iter.next()) |method| {
             methods_list.append(self.allocator, method.*) catch {};
         }
-        
+
         const methods_str = std.mem.join(self.allocator, ", ", methods_list.items) catch "";
         headers.put("Access-Control-Allow-Methods", methods_str) catch {};
         methods_list.deinit(self.allocator);
-        
+
         // Add allowed headers
         var headers_list = std.ArrayListUnmanaged([]const u8){};
         var headers_iter = self.allowed_headers.keyIterator();
         while (headers_iter.next()) |header| {
             headers_list.append(self.allocator, header.*) catch {};
         }
-        
+
         const headers_str = std.mem.join(self.allocator, ", ", headers_list.items) catch "";
         headers.put("Access-Control-Allow-Headers", headers_str) catch {};
         headers_list.deinit(self.allocator);
-        
+
         headers.put("Access-Control-Max-Age", "86400") catch {}; // 24 hours
-        
+
         return headers;
     }
-    
+
     /// Configure CORS options
     pub fn configure(self: *CORSHangler, options: CORSOptions) !void {
         // Clear existing configuration
         self.allowed_origins.clearRetainingCapacity();
         self.allowed_methods.clearRetainingCapacity();
         self.allowed_headers.clearRetainingCapacity();
-        
+
         // Set origin
         if (options.origin.len > 0) {
             try self.allowed_origins.put(options.origin, true);
         }
-        
+
         // Set methods
         for (options.methods.items) |method| {
             const method_str = @tagName(method);
             try self.allowed_methods.put(method_str, true);
         }
-        
+
         // Set headers
         for (options.headers.items) |header| {
             try self.allowed_headers.put(header, true);
         }
-        
+
         // Add default headers
         self.addDefaultHeaders();
     }
-    
+
     /// Add default allowed headers
     fn addDefaultHeaders(self: *CORSHangler) void {
         const default_headers = &[_][]const u8{
             "Accept",
-            "Accept-Language", 
+            "Accept-Language",
             "Content-Language",
             "Content-Type",
             "Range",
         };
-        
+
         for (default_headers) |header| {
             self.allowed_headers.put(header, true) catch {};
         }
     }
-    
+
     /// Create cache key for preflight response
     fn createCacheKey(self: *CORSHangler, origin: []const u8, method: []const u8, headers: std.ArrayListUnmanaged([]const u8)) PreflightCacheKey {
         var hasher = std.hash.Wyhash.init(0);
-        
+
         // Hash origin
         hasher.update(origin);
-        
+
         // Hash method
         hasher.update(method);
-        
+
         // Hash headers
         var combined_headers: std.ArrayListUnmanaged(u8) = .empty;
         defer combined_headers.deinit(self.allocator);
-        
+
         for (headers.items, 0..) |header, i| {
             if (i > 0) combined_headers.append(self.allocator, ',') catch {};
             combined_headers.appendSlice(self.allocator, header) catch {};
         }
-        
+
         const headers_hash = std.hash.Wyhash.hash(0, combined_headers.items);
-        
+
         return PreflightCacheKey{
             .origin = origin,
             .method = method,
             .headers_hash = headers_hash,
         };
     }
-    
+
     /// Check if header is sensitive (should not be exposed)
     fn isSensitiveHeader(header: []const u8) bool {
         const sensitive_headers = &[_][]const u8{
@@ -451,21 +451,21 @@ pub const CORSHangler = struct {
             "Origin",
             "Referer",
         };
-        
+
         for (sensitive_headers) |sensitive| {
             if (std.ascii.eqlIgnoreCase(header, sensitive)) {
                 return true;
             }
         }
-        
+
         return false;
     }
-    
+
     /// Clear preflight cache
     pub fn clearCache(self: *CORSHangler) void {
         self.preflight_cache.clearRetainingCapacity();
     }
-    
+
     /// Get cache statistics
     pub fn getCacheStats(self: *CORSHangler) struct { cached_responses: usize, cache_size: usize } {
         return .{
@@ -487,19 +487,19 @@ test "cors handler init" {
     const allocator = std.testing.allocator;
     var handler = CORSHangler.init(allocator);
     defer handler.deinit();
-    
+
     // Test basic initialization
     const origin = "https://example.com";
     var options = CORSOptions.init(allocator);
     defer options.deinit();
-    
+
     options.origin = origin;
     options.addMethod(.GET);
     options.addMethod(.POST);
     options.addHeader("Content-Type");
-    
+
     try handler.configure(options);
-    
+
     try std.testing.expect(handler.allowed_origins.get(origin) != null);
     try std.testing.expect(handler.allowed_methods.get("GET") != null);
     try std.testing.expect(handler.allowed_headers.get("Content-Type") != null);
@@ -509,13 +509,13 @@ test "preflight request detection" {
     const allocator = std.testing.allocator;
     var handler = CORSHangler.init(allocator);
     defer handler.deinit();
-    
+
     var headers = StringHashMap([]const u8).init(allocator);
     defer headers.deinit();
-    
+
     headers.put("Origin", "https://example.com") catch {};
     headers.put("Access-Control-Request-Method", "POST") catch {};
-    
+
     try std.testing.expect(handler.isPreflightRequest("OPTIONS", headers));
     try std.testing.expect(!handler.isPreflightRequest("POST", headers));
 }

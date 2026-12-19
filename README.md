@@ -26,7 +26,7 @@ z-net pairs a **Rust sans-I/O + `compio-driver` network engine** (`engine/`) wit
 
 ## Prerequisites
 
-- **Zig**: `0.16.0`
+- **Zig**: `0.17.1`
 - **Rust**: Toolchain supporting `rust-version = "1.99"` (see `engine/Cargo.toml`)
 - **Native build tools**: C/C++ toolchain and CMake/Perl required to compile BoringSSL and `quiche`
 - **Optional (`enterprise-auth` feature)**: `libkrb5-dev` on Linux (macOS ships GSSAPI; Windows uses SSPI)

@@ -8,7 +8,7 @@ Make sure you have these installed:
 
 ```bash
 # Check your versions
-zig version      # Should be 0.16.0+
+zig version      # Should be 0.17.1+
 rustc --version  # Latest
 ```
 
@@ -18,7 +18,7 @@ rustc --version  # Latest
 git clone https://github.com/Intro0siddiqui/z-net
 cd z-net
 
-# Build libznet.a static library and tools using Zig 0.16.0
+# Build libznet.a static library and tools using Zig 0.17.1
 zig build -Doptimize=ReleaseFast
 ```
 

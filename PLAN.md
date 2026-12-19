@@ -2,7 +2,7 @@
 
 > **Status:** **PHASES 1–6 COMPLETED (100% of Planned Work)**  
 > **Test Results:** 63 / 63 Rust Engine Tests Passing, 21 / 21 Zig Network Tests Passing  
-> **Toolchain:** Zig 0.16.0, Rust stable (rustls 0.23, mio 1.0, quinn-proto 0.11)
+> **Toolchain:** Zig 0.17.1, Rust stable (rustls 0.23, mio 1.0, quinn-proto 0.11)
 
 ---
 
@@ -26,7 +26,7 @@
 - `.gitignore`: Excludes `engine/target/`.
 
 ### Phase 2 — `std.net` → `std.Io.net` Migration (COMPLETED)
-Migrated all Zig networking code to Zig 0.16.0 `std.Io.net`:
+Migrated all Zig networking code to Zig 0.17.1 `std.Io.net`:
 - `src/z_monitoring/dashboard.zig`: Rewritten for `std.Io.net.Server` and `std.http.Server(Reader, Writer)`.
 - `src/z_socket/socket.zig`: Switched `std.net` → `std.Io.net.IpAddress` unions (`.ip4` / `.ip6`).
 - `src/z_health/checker.zig`: Switched to `Stream.connect`-based connection loops with `io_ctx`.

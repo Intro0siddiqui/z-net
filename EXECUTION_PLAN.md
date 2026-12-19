@@ -2,7 +2,7 @@
 
 **Branch:** `feat/refactor-zig-016-build-green-stubs-honest`
 **Base:** `master` (active development)
-**Zig:** 0.16.0 | **Rust:** stable (rustls 0.23, quinn-proto 0.11)
+**Zig:** 0.17.1 | **Rust:** stable (rustls 0.23, quinn-proto 0.11)
 **Date:** 2026-06-04
 
 ---

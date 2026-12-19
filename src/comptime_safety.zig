@@ -33,14 +33,14 @@ pub fn hasPointers(comptime T: type) bool {
         .vector => |vec| hasPointers(vec.child),
         .error_union => |eu| hasPointers(eu.payload),
         .@"struct" => |s| blk: {
-            inline for (s.fields) |field| {
-                if (hasPointers(field.type)) break :blk true;
+            inline for (s.field_types) |field_type| {
+                if (hasPointers(field_type)) break :blk true;
             }
             break :blk false;
         },
         .@"union" => |u| blk: {
-            inline for (u.fields) |field| {
-                if (hasPointers(field.type)) break :blk true;
+            inline for (u.field_types) |field_type| {
+                if (hasPointers(field_type)) break :blk true;
             }
             break :blk false;
         },
@@ -66,13 +66,13 @@ pub fn assertNoPointers(comptime T: type) void {
             .vector => |vec| assertNoPointers(vec.child),
             .error_union => |eu| assertNoPointers(eu.payload),
             .@"struct" => |s| {
-                for (s.fields) |field| {
-                    assertNoPointers(field.type);
+                for (s.field_types) |field_type| {
+                    assertNoPointers(field_type);
                 }
             },
             .@"union" => |u| {
-                for (u.fields) |field| {
-                    assertNoPointers(field.type);
+                for (u.field_types) |field_type| {
+                    assertNoPointers(field_type);
                 }
             },
             .@"opaque" => {
@@ -103,8 +103,8 @@ pub fn podDiagnostic(comptime T: type) ?[]const u8 {
                 break :blk "struct must have extern or packed layout";
             }
             if (@sizeOf(T) == 0) break :blk "zero-sized struct is not POD";
-            inline for (s.fields) |field| {
-                if (podDiagnostic(field.type)) |reason| break :blk reason;
+            inline for (s.field_types) |field_type| {
+                if (podDiagnostic(field_type)) |reason| break :blk reason;
             }
             break :blk null;
         },
@@ -114,8 +114,8 @@ pub fn podDiagnostic(comptime T: type) ?[]const u8 {
             }
             if (u.tag_type != null) break :blk "tagged union is not POD";
             if (@sizeOf(T) == 0) break :blk "zero-sized union is not POD";
-            inline for (u.fields) |field| {
-                if (podDiagnostic(field.type)) |reason| break :blk reason;
+            inline for (u.field_types) |field_type| {
+                if (podDiagnostic(field_type)) |reason| break :blk reason;
             }
             break :blk null;
         },
@@ -162,20 +162,20 @@ fn isSafeScratchArgInner(comptime T: type, comptime visited: []const type) bool 
         const next_visited: []const type = &next_arr;
 
         break :blk switch (@typeInfo(T)) {
-            .pointer => |p| p.is_const and isSafeScratchArgInner(p.child, next_visited),
+            .pointer => |p| p.attrs.@"const" and isSafeScratchArgInner(p.child, next_visited),
             .optional => |opt| isSafeScratchArgInner(opt.child, next_visited),
             .array => |arr| isSafeScratchArgInner(arr.child, next_visited),
             .vector => |vec| isSafeScratchArgInner(vec.child, next_visited),
             .error_union => |eu| isSafeScratchArgInner(eu.payload, next_visited),
             .@"struct" => |s| struct_blk: {
-                for (s.fields) |field| {
-                    if (!isSafeScratchArgInner(field.type, next_visited)) break :struct_blk false;
+                for (s.field_types) |field_type| {
+                    if (!isSafeScratchArgInner(field_type, next_visited)) break :struct_blk false;
                 }
                 break :struct_blk true;
             },
             .@"union" => |u| union_blk: {
-                for (u.fields) |field| {
-                    if (!isSafeScratchArgInner(field.type, next_visited)) break :union_blk false;
+                for (u.field_types) |field_type| {
+                    if (!isSafeScratchArgInner(field_type, next_visited)) break :union_blk false;
                 }
                 break :union_blk true;
             },
@@ -198,9 +198,9 @@ pub fn assertSafeScratchArgs(comptime ArgsT: type) void {
         if (info != .@"struct" or !info.@"struct".is_tuple) {
             @compileError("comptime_safety.assertSafeScratchArgs: args must be a tuple, got '" ++ @typeName(ArgsT) ++ "'");
         }
-        for (info.@"struct".fields) |field| {
-            if (!isSafeScratchArg(field.type)) {
-                @compileError("comptime_safety.assertSafeScratchArgs: scratch arg type '" ++ @typeName(field.type) ++ "' may allow mutable out-pointer or allocator/arena escape");
+        for (info.@"struct".field_types) |field_type| {
+            if (!isSafeScratchArg(field_type)) {
+                @compileError("comptime_safety.assertSafeScratchArgs: scratch arg type '" ++ @typeName(field_type) ++ "' may allow mutable out-pointer or allocator/arena escape");
             }
         }
     }
@@ -244,17 +244,17 @@ fn CallArgsTuple(comptime Fn: anytype, comptime ArgsT: type) type {
         @compileError("comptime_safety.withScratch: args must be a tuple, got '" ++ @typeName(ArgsT) ++ "'");
     }
 
-    const args_fields = args_info.@"struct".fields;
-    if (fn_info.params.len != args_fields.len + 1) {
+    const args_fields = args_info.@"struct".field_types;
+    if (fn_info.param_types.len != args_fields.len + 1) {
         @compileError("comptime_safety.withScratch: workFn must accept a leading std.mem.Allocator plus all tuple args");
     }
 
-    var types: [fn_info.params.len]type = undefined;
+    var types: [fn_info.param_types.len]type = undefined;
     types[0] = std.mem.Allocator;
-    inline for (args_fields, 0..) |field, i| {
-        types[i + 1] = fn_info.params[i + 1].type orelse field.type;
+    inline for (args_fields, 0..) |field_type, i| {
+        types[i + 1] = fn_info.param_types[i + 1] orelse field_type;
     }
-    return std.meta.Tuple(&types);
+    return @Tuple(&types);
 }
 
 /// Executes `workFn(arena.allocator(), args...)` and resets `arena` (retaining capacity)
@@ -273,10 +273,10 @@ pub fn withScratch(
 
     const CallArgsT = CallArgsTuple(workFn, ArgsT);
     comptime {
-        const call_fields = @typeInfo(CallArgsT).@"struct".fields;
-        for (call_fields[1..]) |field| {
-            if (!isSafeScratchArg(field.type)) {
-                @compileError("comptime_safety.withScratch: workFn parameter type '" ++ @typeName(field.type) ++ "' may allow mutable out-pointer or allocator/arena escape");
+        const call_fields = @typeInfo(CallArgsT).@"struct".field_types;
+        for (call_fields[1..]) |field_type| {
+            if (!isSafeScratchArg(field_type)) {
+                @compileError("comptime_safety.withScratch: workFn parameter type '" ++ @typeName(field_type) ++ "' may allow mutable out-pointer or allocator/arena escape");
             }
         }
     }
@@ -297,7 +297,7 @@ pub fn withScratch(
         _ = arena.reset(.retain_capacity);
     }
 
-    const args_len = @typeInfo(ArgsT).@"struct".fields.len;
+    const args_len = @typeInfo(ArgsT).@"struct".field_types.len;
     var call_args: CallArgsT = undefined;
     call_args[0] = arena.allocator();
     inline for (0..args_len) |i| {
