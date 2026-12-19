@@ -97,7 +97,7 @@ export fn znet_webtransport_send_stream_write(
         // to the connection-side buffer and return the number of bytes
         // accepted. The browser should check the return value to detect
         // backpressure.
-        const written = handle.quic_stream.write(data[0..len]) catch return -1;
+        const written = handle.quic_stream.write(data[0..len]) catch return -1; // RULE-06-OK: caller-owned C buffer; ptr+len valid by FFI contract
         return @intCast(written);
     }
     return -1;
@@ -111,7 +111,7 @@ export fn znet_webtransport_send_stream_read(
     if (stream) |s| {
         const handle: *webtransport.StreamHandle = @ptrCast(@alignCast(s));
         if (!handle.is_readable) return -1;
-        const n = handle.quic_stream.read(buf[0..cap]) catch return -1;
+        const n = handle.quic_stream.read(buf[0..cap]) catch return -1; // RULE-06-OK: caller-owned C buffer; ptr+len valid by FFI contract
         return @intCast(n);
     }
     return -1;
@@ -124,7 +124,7 @@ export fn znet_webtransport_send_datagram(
 ) i32 {
     if (handle) |h| {
         const session: *webtransport.WebTransport = @ptrCast(@alignCast(h));
-        session.sendDatagram(data[0..len]) catch return -1;
+        session.sendDatagram(data[0..len]) catch return -1; // RULE-06-OK: caller-owned C buffer; ptr+len valid by FFI contract
         return 0;
     }
     return -1;

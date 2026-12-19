@@ -160,7 +160,7 @@ pub const WebSocketFrame = struct {
         const first_byte = data[0];
         self.fin = (first_byte & 0x80) != 0;
         const opcode_value: u4 = @truncate(first_byte & 0x0F);
-        self.opcode = @enumFromInt(opcode_value);
+        self.opcode = std.enums.fromInt(WebSocketFrameType, opcode_value) orelse return error.InvalidOpcode;
 
         // Parse second byte
         const second_byte = data[1];

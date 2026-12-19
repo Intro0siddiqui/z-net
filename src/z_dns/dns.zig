@@ -77,7 +77,7 @@ pub const DnsResolver = struct {
 
         // Try DoH first if preferred
         var answers: []DnsAnswer = undefined;
-        
+
         if (self.prefer_doh) {
             answers = self.resolveDoh(query) catch {
                 // Fall back to DoT
@@ -112,14 +112,12 @@ pub const DnsResolver = struct {
         const doh_server = "https://dns.cloudflare.com/dns-query";
         const dns_query = try encodeDnsQuery(query);
         _ = dns_query;
-        
+
         // Create HTTP request
         var http_req = http.HttpRequest.init(self.allocator);
         defer http_req.deinit();
 
-        const headers = try std.fmt.allocPrint(self.allocator, 
-            "Accept: application/dns-json\r\n", 
-            .{});
+        const headers = try std.fmt.allocPrint(self.allocator, "Accept: application/dns-json\r\n", .{});
         defer self.allocator.free(headers);
 
         const response = try http_req.get(doh_server, &.{
@@ -144,7 +142,7 @@ pub const DnsResolver = struct {
         for (dot_servers) |server| {
             const colon_idx = std.mem.indexOf(u8, server, ":").?;
             const host = server[0..colon_idx];
-            const port = std.fmt.parseInt(u16, server[colon_idx + 1..], 10) catch continue;
+            const port = std.fmt.parseInt(u16, server[colon_idx + 1 ..], 10) catch continue;
 
             // Create TLS socket
             var socket_conn = socket.Socket.create(self.io_ctx, .inet, .stream) catch continue;
@@ -156,7 +154,7 @@ pub const DnsResolver = struct {
             // Wrap in TLS
             var tls_conn = tls.TlsConnection.init(self.allocator, host) catch continue;
             defer tls_conn.deinit();
-            
+
             tls_conn.connect(socket_conn) catch continue;
 
             // Send DNS query over TLS
@@ -180,15 +178,15 @@ pub const DnsResolver = struct {
     fn resolveUdp(self: *Self, query: DnsQuery) DnsError![]DnsAnswer {
         // Raw UDP DNS implementation
         const dns_servers = &[_][]const u8{
-            "1.1.1.1:53",   // Cloudflare
-            "8.8.8.8:53",   // Google
-            "9.9.9.9:53",   // Quad9
+            "1.1.1.1:53", // Cloudflare
+            "8.8.8.8:53", // Google
+            "9.9.9.9:53", // Quad9
         };
 
         for (dns_servers) |server| {
             const colon_idx = std.mem.indexOf(u8, server, ":").?;
             const host = server[0..colon_idx];
-            const port = std.fmt.parseInt(u16, server[colon_idx + 1..], 10) catch continue;
+            const port = std.fmt.parseInt(u16, server[colon_idx + 1 ..], 10) catch continue;
 
             // Create UDP socket
             var socket_conn = socket.Socket.create(self.io_ctx, .inet, .dgram) catch continue;
@@ -328,18 +326,18 @@ fn parseDnsResponse(data: []const u8, query: DnsQuery, allocator: std.mem.Alloca
     var offset: usize = 0;
 
     // Parse header
-    const id = std.mem.readInt(u16, data[offset..offset + 2], .big);
+    const id = std.mem.readInt(u16, data[offset .. offset + 2], .big);
     _ = id;
     offset += 2;
 
-    const flags = std.mem.readInt(u16, data[offset..offset + 2], .big);
+    const flags = std.mem.readInt(u16, data[offset .. offset + 2], .big);
     _ = flags;
     offset += 2;
 
-    const questions = std.mem.readInt(u16, data[offset..offset + 2], .big);
+    const questions = std.mem.readInt(u16, data[offset .. offset + 2], .big);
     offset += 2;
 
-    const answers = std.mem.readInt(u16, data[offset..offset + 2], .big);
+    const answers = std.mem.readInt(u16, data[offset .. offset + 2], .big);
     offset += 2;
 
     // Skip to answers section
@@ -371,26 +369,27 @@ fn parseDnsResponse(data: []const u8, query: DnsQuery, allocator: std.mem.Alloca
         errdefer allocator.free(name);
 
         if (offset + 10 > data.len) return error.MalformedDnsMessage;
-        const answer_type = std.mem.readInt(u16, data[offset..offset + 2], .big);
+        const answer_type = std.mem.readInt(u16, data[offset .. offset + 2], .big);
         offset += 2;
 
-        const answer_class = std.mem.readInt(u16, data[offset..offset + 2], .big);
+        const answer_class = std.mem.readInt(u16, data[offset .. offset + 2], .big);
         _ = answer_class;
         offset += 2;
 
-        const ttl = std.mem.readInt(u32, data[offset..offset + 4], .big);
+        const ttl = std.mem.readInt(u32, data[offset .. offset + 4], .big);
         offset += 4;
 
-        const data_length = std.mem.readInt(u16, data[offset..offset + 2], .big);
+        const data_length = std.mem.readInt(u16, data[offset .. offset + 2], .big);
         offset += 2;
 
         if (offset + data_length > data.len) return error.MalformedDnsMessage;
-        const answer_data = data[offset..offset + data_length];
+        const answer_data = data[offset .. offset + data_length];
         offset += data_length;
 
+        const record_type = std.enums.fromInt(DnsRecordType, answer_type) orelse continue;
         try answer_list.append(allocator, DnsAnswer{
             .name = name,
-            .record_type = @enumFromInt(answer_type),
+            .record_type = record_type,
             .ttl = ttl,
             .data = answer_data,
         });
@@ -430,8 +429,8 @@ pub fn parseDoHResponse(json_response: std.json.Value, query: DnsQuery, allocato
                         const record_type: DnsRecordType = blk: {
                             if (answer.object.get("type")) |t_val| {
                                 switch (t_val) {
-                                    .integer => |i| break :blk @enumFromInt(@as(u16, @truncate(@as(u64, @bitCast(i))))),
-                                    .string => |s| break :blk @enumFromInt(std.fmt.parseInt(u16, s, 10) catch 1),
+                                    .integer => |i| break :blk (std.enums.fromInt(DnsRecordType, @as(u16, @truncate(@as(u64, @bitCast(i))))) orelse .A),
+                                    .string => |s| break :blk (std.enums.fromInt(DnsRecordType, std.fmt.parseInt(u16, s, 10) catch 1) orelse .A),
                                     else => break :blk .A,
                                 }
                             }
@@ -505,7 +504,7 @@ fn parseDomainName(data: []const u8, offset: *usize, allocator: std.mem.Allocato
         if (current_offset + label_length > data.len) return error.MalformedDnsMessage;
 
         if (labels.items.len > 0) try labels.append(allocator, '.');
-        try labels.appendSlice(allocator, data[current_offset..current_offset + label_length]);
+        try labels.appendSlice(allocator, data[current_offset .. current_offset + label_length]);
         current_offset += label_length;
     }
 

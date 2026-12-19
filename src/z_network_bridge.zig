@@ -276,7 +276,7 @@ pub const Connection = struct {
             &bytes_read,
         );
 
-        const err: NetErrorCode = @enumFromInt(result);
+        const err: NetErrorCode = std.enums.fromInt(NetErrorCode, result) orelse return error.Unknown;
         switch (err) {
             .None => return bytes_read,
             .WouldBlock => return error.WouldBlock,
@@ -297,7 +297,7 @@ pub const Connection = struct {
             &bytes_written,
         );
 
-        const err: NetErrorCode = @enumFromInt(result);
+        const err: NetErrorCode = std.enums.fromInt(NetErrorCode, result) orelse return error.Unknown;
         switch (err) {
             .None => return bytes_written,
             .WouldBlock => return error.WouldBlock,
@@ -317,7 +317,7 @@ pub const Connection = struct {
     /// Get state
     pub fn getState(self: *Self) ConnState {
         const state = net_conn_state(self.engine, self.handle);
-        return @enumFromInt(state);
+        return std.enums.fromInt(ConnState, state) orelse .Closed;
     }
 };
 

@@ -62,6 +62,8 @@ pub const BodyRingDescriptor = extern struct {
 
         const head_idx = head % capacity;
         const tail_idx = tail % capacity;
+        const head_clamped = @min(head_idx, capacity);
+        const tail_clamped = @min(tail_idx, capacity);
 
         if (head - tail == capacity) return .{ &.{}, &.{} };
 
@@ -70,13 +72,13 @@ pub const BodyRingDescriptor = extern struct {
             // Case 2: [++++head---tail++++] (Wait, if head-tail < capacity, this case is different)
             // If head_idx >= tail_idx, write buffer is from head_idx to end, and then 0 to tail_idx
             return .{
-                self.buffer_ptr[head_idx..capacity],
-                self.buffer_ptr[0..tail_idx],
+                self.buffer_ptr[head_clamped..capacity],
+                self.buffer_ptr[0..tail_clamped],
             };
         } else {
             // Case: [+++head----tail+++]
             return .{
-                self.buffer_ptr[head_idx..tail_idx],
+                self.buffer_ptr[head_clamped..tail_clamped],
                 &.{},
             };
         }

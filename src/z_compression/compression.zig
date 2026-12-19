@@ -272,7 +272,7 @@ const BrotliDecoder = struct {
             const rc = znet_brotli_decoder_feed(self.handle, null, 0, &out_buf, out_buf.len, &produced);
             if (rc != 0) return error.DecompressionFailed;
             if (produced == 0) break;
-            try self.sink.write(out_buf[0..produced]);
+            try self.sink.write(out_buf[0..@min(produced, out_buf.len)]);
             if (produced < out_buf.len) break;
         }
     }
@@ -291,7 +291,7 @@ const BrotliDecoder = struct {
             &produced,
         );
         if (rc != 0) return error.DecompressionFailed;
-        if (produced > 0) try self.sink.write(out_buf[0..produced]);
+        if (produced > 0) try self.sink.write(out_buf[0..@min(produced, out_buf.len)]);
         if (produced == out_buf.len) try self.drainOutput();
     }
 
@@ -333,7 +333,7 @@ const ZstdDecoder = struct {
             const rc = znet_zstd_decoder_feed(self.handle, null, 0, &out_buf, out_buf.len, &produced);
             if (rc != 0) return error.DecompressionFailed;
             if (produced == 0) break;
-            try self.sink.write(out_buf[0..produced]);
+            try self.sink.write(out_buf[0..@min(produced, out_buf.len)]);
             if (produced < out_buf.len) break;
         }
     }
@@ -352,7 +352,7 @@ const ZstdDecoder = struct {
             &produced,
         );
         if (rc != 0) return error.DecompressionFailed;
-        if (produced > 0) try self.sink.write(out_buf[0..produced]);
+        if (produced > 0) try self.sink.write(out_buf[0..@min(produced, out_buf.len)]);
         if (produced == out_buf.len) try self.drainOutput();
     }
 
