@@ -39,15 +39,15 @@ pub struct WebSocketFrame {
     pub payload: Vec<u8>,
 }
 
+/// Maximum allowed WebSocket frame payload length (16 MiB).
+pub const MAX_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
 impl WebSocketFrame {
     pub fn new(fin: bool, opcode: Opcode, payload: Vec<u8>, masked: bool) -> Self {
         let masking_key = if masked {
-            // Generate pseudo-random masking key
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos();
-            Some(nanos.to_ne_bytes())
+            let mut key = [0u8; 4];
+            crate::protocols::tls::random_bytes(&mut key);
+            Some(key)
         } else {
             None
         };
@@ -134,7 +134,11 @@ impl WebSocketFrame {
         let masked = (b2 & 0x80) != 0;
         let len_code = b2 & 0x7F;
 
-        let mut offset = 2;
+        if opcode.is_control() && !fin {
+            return Err("Control frames must not be fragmented (FIN must be set)".to_string());
+        }
+
+        let mut offset = 2usize;
         let payload_len: usize = match len_code {
             126 => {
                 if buf.len() < offset + 2 {
@@ -150,12 +154,32 @@ impl WebSocketFrame {
                 }
                 let mut bytes = [0u8; 8];
                 bytes.copy_from_slice(&buf[offset..offset + 8]);
-                let len = u64::from_be_bytes(bytes) as usize;
+                let len_u64 = u64::from_be_bytes(bytes);
+                if len_u64 > MAX_FRAME_PAYLOAD_BYTES as u64 {
+                    return Err(format!(
+                        "WebSocket frame payload length {} exceeds maximum of {}",
+                        len_u64, MAX_FRAME_PAYLOAD_BYTES
+                    ));
+                }
                 offset += 8;
-                len
+                len_u64 as usize
             }
             len => len as usize,
         };
+
+        if opcode.is_control() && payload_len > 125 {
+            return Err(format!(
+                "Control frame payload length {} exceeds RFC 6455 maximum of 125 bytes",
+                payload_len
+            ));
+        }
+
+        if payload_len > MAX_FRAME_PAYLOAD_BYTES {
+            return Err(format!(
+                "WebSocket frame payload length {} exceeds maximum of {}",
+                payload_len, MAX_FRAME_PAYLOAD_BYTES
+            ));
+        }
 
         let masking_key = if masked {
             if buf.len() < offset + 4 {
@@ -169,18 +193,20 @@ impl WebSocketFrame {
             None
         };
 
-        if buf.len() < offset + payload_len {
+        let end = offset
+            .checked_add(payload_len)
+            .ok_or_else(|| "WebSocket frame length overflow".to_string())?;
+        if buf.len() < end {
             return Ok(None);
         }
 
-        let raw_payload = &buf[offset..offset + payload_len];
+        let raw_payload = &buf[offset..end];
         let payload = if let Some(key) = masking_key {
             raw_payload.iter().enumerate().map(|(i, &b)| b ^ key[i % 4]).collect()
         } else {
             raw_payload.to_vec()
         };
 
-        let consumed = offset + payload_len;
         Ok(Some((
             Self {
                 fin,
@@ -189,7 +215,7 @@ impl WebSocketFrame {
                 masking_key,
                 payload,
             },
-            consumed,
+            end,
         )))
     }
 }
@@ -238,5 +264,26 @@ mod tests {
         let (decoded, consumed) = WebSocketFrame::decode(&encoded).expect("decode").unwrap();
         assert_eq!(consumed, encoded.len());
         assert_eq!(decoded.payload.len(), 300);
+    }
+
+    #[test]
+    fn test_control_frame_validation() {
+        // Fragmented ping (FIN=0, opcode=0x9, len=0)
+        let fragmented_ping = [0x09, 0x00];
+        assert!(WebSocketFrame::decode(&fragmented_ping).is_err());
+
+        // Oversized ping (FIN=1, opcode=0x9, len=126, extended=126)
+        let oversized_ping = [0x89, 126, 0x00, 126];
+        assert!(WebSocketFrame::decode(&oversized_ping).is_err());
+
+        // Oversized 64-bit binary frame (exceeds MAX_FRAME_PAYLOAD_BYTES)
+        let mut huge = vec![0x82, 127];
+        huge.extend_from_slice(&((MAX_FRAME_PAYLOAD_BYTES as u64) + 1).to_be_bytes());
+        assert!(WebSocketFrame::decode(&huge).is_err());
+
+        // Overflowing 64-bit length (u64::MAX)
+        let mut overflow = vec![0x82, 127];
+        overflow.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(WebSocketFrame::decode(&overflow).is_err());
     }
 }

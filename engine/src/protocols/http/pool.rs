@@ -44,31 +44,84 @@ pub struct PooledSocket<T> {
     pub is_h2: bool,
 }
 
+/// Default global maximum number of idle connections across all pool keys.
+pub const DEFAULT_MAX_IDLE_TOTAL: usize = 256;
+
 /// A unified, memory-efficient connection pool supporting partition isolation.
 pub struct ConnectionPool<T> {
     idle: HashMap<PoolKey, Vec<PooledSocket<T>>>,
     max_idle_per_key: usize,
+    max_idle_total: usize,
     idle_timeout: Duration,
 }
 
 impl<T> ConnectionPool<T> {
     pub fn new(max_idle_per_key: usize, idle_timeout: Duration) -> Self {
+        Self::with_max_idle_total(max_idle_per_key, DEFAULT_MAX_IDLE_TOTAL, idle_timeout)
+    }
+
+    pub fn with_max_idle_total(
+        max_idle_per_key: usize,
+        max_idle_total: usize,
+        idle_timeout: Duration,
+    ) -> Self {
         Self {
             idle: HashMap::new(),
             max_idle_per_key,
+            max_idle_total,
             idle_timeout,
         }
     }
 
     /// Store an idle connection back into the pool for reuse.
     pub fn put(&mut self, key: PoolKey, socket: T, is_h2: bool) {
+        if self.max_idle_per_key == 0 || self.max_idle_total == 0 {
+            return;
+        }
+        if self.idle.get(&key).map_or(0, Vec::len) >= self.max_idle_per_key {
+            return;
+        }
+        if self.total_idle() >= self.max_idle_total {
+            self.evict_expired();
+        }
+        while self.total_idle() >= self.max_idle_total {
+            if !self.evict_oldest() {
+                return;
+            }
+        }
         let list = self.idle.entry(key).or_default();
-        if list.len() < self.max_idle_per_key {
-            list.push(PooledSocket {
-                socket,
-                inserted_at: Instant::now(),
-                is_h2,
-            });
+        list.push(PooledSocket {
+            socket,
+            inserted_at: Instant::now(),
+            is_h2,
+        });
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let mut oldest: Option<(PoolKey, usize, Instant)> = None;
+        for (k, list) in &self.idle {
+            for (idx, sock) in list.iter().enumerate() {
+                if oldest
+                    .as_ref()
+                    .map_or(true, |(_, _, ts)| sock.inserted_at < *ts)
+                {
+                    oldest = Some((k.clone(), idx, sock.inserted_at));
+                }
+            }
+        }
+        if let Some((key, idx, _)) = oldest {
+            let remove_key = if let Some(list) = self.idle.get_mut(&key) {
+                list.remove(idx);
+                list.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                self.idle.remove(&key);
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -228,5 +281,24 @@ mod tests {
         assert!(pool.get(&socks5_proxy_a).is_none());
         assert_eq!(pool.get(&http_proxy_a_lower).expect("proxy host case-insensitive").socket, 2);
         assert_eq!(pool.get(&direct).expect("direct socket isolated").socket, 1);
+    }
+
+    #[test]
+    fn test_pool_global_max_idle_total_evicts_oldest() {
+        let mut pool = ConnectionPool::with_max_idle_total(4, 2, Duration::from_secs(60));
+        let k1 = PoolKey::new(0, "a.example.com", 443, true);
+        let k2 = PoolKey::new(0, "b.example.com", 443, true);
+        let k3 = PoolKey::new(0, "c.example.com", 443, true);
+
+        pool.put(k1.clone(), 1, false);
+        std::thread::sleep(Duration::from_millis(5));
+        pool.put(k2.clone(), 2, false);
+        std::thread::sleep(Duration::from_millis(5));
+        pool.put(k3.clone(), 3, false);
+
+        assert_eq!(pool.total_idle(), 2);
+        assert!(pool.get(&k1).is_none(), "oldest idle socket should be evicted");
+        assert_eq!(pool.get(&k2).unwrap().socket, 2);
+        assert_eq!(pool.get(&k3).unwrap().socket, 3);
     }
 }

@@ -216,6 +216,16 @@ pub extern "C" fn znet_proxy_parse_first(
     }
 }
 
+/// Free a C string allocated by `znet_proxy_parse_first`.
+#[no_mangle]
+pub extern "C" fn znet_proxy_string_free(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        unsafe {
+            let _ = CString::from_raw(ptr);
+        }
+    }
+}
+
 pub fn parse_pac_rule_first(rstr: &str) -> Option<ProxyRule> {
     for part in rstr.split(';') {
         let p = part.trim();
@@ -449,7 +459,13 @@ fn eval_single_cond(cond: &str, url: &str, host: &str) -> bool {
         if parts.len() >= 2 {
             let target_host = if parts[0].trim() == "host" { host } else { parts[0].trim().trim_matches('"') };
             let domain = parts[1].trim().trim_matches('"');
-            return target_host.ends_with(domain);
+            let target_lower = target_host.to_ascii_lowercase();
+            let domain_lower = domain.to_ascii_lowercase();
+            if domain_lower.starts_with('.') {
+                return target_lower.ends_with(&domain_lower);
+            }
+            return target_lower == domain_lower
+                || target_lower.ends_with(&format!(".{}", domain_lower));
         }
     }
 
@@ -607,6 +623,22 @@ pub fn establish_http_connect_tunnel(
     target_host: &str,
     target_port: u16,
 ) -> Result<(), String> {
+    if target_host.is_empty()
+        || target_host
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c.is_ascii_control() || c.is_whitespace())
+    {
+        return Err("Invalid target_host for HTTP CONNECT".to_string());
+    }
+
+    let timeout = std::time::Duration::from_secs(30);
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("Failed to set proxy read timeout: {}", e))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("Failed to set proxy write timeout: {}", e))?;
+
     let connect_req = format!(
         "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: keep-alive\r\nUser-Agent: Zawra/1.0\r\n\r\n",
         target_host, target_port, target_host, target_port
@@ -629,7 +661,7 @@ pub fn establish_http_connect_tunnel(
         let response_str = String::from_utf8_lossy(&buf[..total_read]);
         if let Some(header_end) = response_str.find("\r\n\r\n") {
             let first_line = response_str[..header_end].lines().next().unwrap_or("");
-            if first_line.contains(" 200 ") || first_line.ends_with(" 200") {
+            if first_line.split_ascii_whitespace().nth(1) == Some("200") {
                 return Ok(());
             } else {
                 return Err(format!("Proxy rejected CONNECT with status: {}", first_line));
@@ -868,5 +900,41 @@ mod tests {
         assert!(establish_socks5_tunnel(&mut client_stream, "api.example.com", 443).is_ok());
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_pac_dns_domain_is_dot_boundary() {
+        assert!(eval_cond("dnsDomainIs(host, \"google.com\")", "https://mail.google.com/", "mail.google.com"));
+        assert!(eval_cond("dnsDomainIs(host, \"google.com\")", "https://google.com/", "google.com"));
+        assert!(!eval_cond("dnsDomainIs(host, \"google.com\")", "https://evilgoogle.com/", "evilgoogle.com"));
+        assert!(eval_cond("dnsDomainIs(host, \".google.com\")", "https://mail.google.com/", "mail.google.com"));
+        assert!(!eval_cond("dnsDomainIs(host, \".google.com\")", "https://evilgoogle.com/", "evilgoogle.com"));
+    }
+
+    #[test]
+    fn test_http_connect_rejects_invalid_host_and_spoofed_status() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 403 Error 200 not ok\r\n\r\n");
+            }
+        });
+
+        let mut client_stream = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+        assert!(establish_http_connect_tunnel(&mut client_stream, "bad\r\nhost", 443).is_err());
+        assert!(establish_http_connect_tunnel(&mut client_stream, "target.com", 443).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn test_znet_proxy_string_free_null_and_roundtrip() {
+        znet_proxy_string_free(std::ptr::null_mut());
+        let s = CString::new("proxy.local").unwrap().into_raw();
+        znet_proxy_string_free(s);
     }
 }

@@ -75,6 +75,19 @@ impl StoredCookie {
     }
 }
 
+/// Maximum cookie Max-Age allowed (400 days per modern browser / RFC 6265bis cap).
+const MAX_COOKIE_AGE_SECS: u64 = 400 * 24 * 60 * 60;
+/// Maximum number of cookies stored per session to prevent unbounded memory growth.
+const MAX_COOKIES_PER_SESSION: usize = 3000;
+
+fn is_ip_literal(host: &str) -> bool {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed.parse::<std::net::IpAddr>().is_ok()
+}
+
 /// Thread-safe, multi-session RFC 6265 Cookie Jar.
 pub struct CookieJar {
     /// Partitions cookies by session_id to isolate private browsing / distinct profiles.
@@ -110,21 +123,32 @@ impl CookieJar {
         let name = parsed.name().to_string();
         let value = parsed.value().to_string();
 
-        // Determine domain
+        // Determine domain (RFC 6265 §5.1.3 / §5.3)
         let (domain, host_only) = if let Some(d) = parsed.domain() {
             let d_clean = d.trim_start_matches('.').to_ascii_lowercase();
-            // Verify domain attribute: host must end with domain attribute
-            if host != d_clean && !host.ends_with(&format!(".{}", d_clean)) {
-                // Reject invalid domain attribute trying to set cookie for different TLD/domain
-                return false;
+            if is_ip_literal(&host) {
+                // IP literals may not have Domain= broader than exact host; treat as host-only.
+                if host != d_clean {
+                    return false;
+                }
+                (host.clone(), true)
+            } else {
+                // Verify domain attribute: host must equal or be a subdomain of domain attribute
+                if host != d_clean && !host.ends_with(&format!(".{}", d_clean)) {
+                    // Reject invalid domain attribute trying to set cookie for different TLD/domain
+                    return false;
+                }
+                (d_clean, false)
             }
-            (d_clean, false)
         } else {
             (host.clone(), true)
         };
 
         // Determine path (RFC 6265 Section 5.1.4 default-path)
         let path = if let Some(p) = parsed.path() {
+            if !p.starts_with('/') {
+                return false;
+            }
             p.to_string()
         } else {
             let uri_path = url.path();
@@ -151,7 +175,8 @@ impl CookieJar {
             if secs <= 0 {
                 Some(now.checked_sub(Duration::from_secs(1)).unwrap_or(now))
             } else {
-                Some(now + Duration::from_secs(secs as u64))
+                let clamped = (secs as u64).min(MAX_COOKIE_AGE_SECS);
+                now.checked_add(Duration::from_secs(clamped))
             }
         } else if let Some(cookie::Expiration::DateTime(dt)) = parsed.expires() {
             let ts = dt.unix_timestamp();
@@ -159,7 +184,7 @@ impl CookieJar {
                 Some(now.checked_sub(Duration::from_secs(1)).unwrap_or(now))
             } else {
                 let dur = Duration::from_secs(ts as u64);
-                Some(SystemTime::UNIX_EPOCH + dur)
+                SystemTime::UNIX_EPOCH.checked_add(dur)
             }
         } else {
             None // Session cookie
@@ -191,6 +216,15 @@ impl CookieJar {
 
             // Remove existing cookie with same name, domain, and path
             session_list.retain(|c| !(c.name == name && c.domain == domain && c.path == path));
+
+            // Enforce per-session cookie cap: prune expired first, then evict oldest.
+            if session_list.len() >= MAX_COOKIES_PER_SESSION {
+                session_list.retain(|c| c.expires_at.map_or(true, |exp| now < exp));
+                while session_list.len() >= MAX_COOKIES_PER_SESSION {
+                    session_list.remove(0);
+                }
+            }
+
             session_list.push(cookie_entry);
             true
         } else {
@@ -309,5 +343,48 @@ mod tests {
         // Delete with Max-Age=0
         assert!(jar.process_set_cookie(1, &url, "user=deleted; Max-Age=0; Path=/"));
         assert!(jar.get_cookie_header(1, &url).is_none());
+    }
+
+    #[test]
+    fn test_cookie_rejects_invalid_path() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        assert!(!jar.process_set_cookie(1, &url, "a=1; Path=relative"));
+        assert!(jar.get_cookie_header(1, &url).is_none());
+    }
+
+    #[test]
+    fn test_cookie_ip_literal_host_only() {
+        let jar = CookieJar::new();
+        let ip_url = Url::parse("http://127.0.0.1/").unwrap();
+        // Mismatched Domain= on IP literal is rejected
+        assert!(!jar.process_set_cookie(1, &ip_url, "a=1; Domain=example.com; Path=/"));
+        // Exact IP Domain= is accepted as host-only
+        assert!(jar.process_set_cookie(1, &ip_url, "a=1; Domain=127.0.0.1; Path=/"));
+        assert!(jar.get_cookie_header(1, &ip_url).is_some());
+    }
+
+    #[test]
+    fn test_cookie_max_age_clamped() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        let huge = i64::MAX;
+        assert!(jar.process_set_cookie(1, &url, &format!("k=v; Max-Age={}; Path=/", huge)));
+        let lock = jar.sessions.read().unwrap();
+        let exp = lock.get(&1).unwrap()[0].expires_at.unwrap();
+        let now = SystemTime::now();
+        let max_allowed = Duration::from_secs(MAX_COOKIE_AGE_SECS + 5);
+        assert!(exp.duration_since(now).unwrap() <= max_allowed);
+    }
+
+    #[test]
+    fn test_cookie_per_session_cap() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        for i in 0..(MAX_COOKIES_PER_SESSION + 5) {
+            assert!(jar.process_set_cookie(1, &url, &format!("c{}=v{}; Path=/", i, i)));
+        }
+        let lock = jar.sessions.read().unwrap();
+        assert_eq!(lock.get(&1).unwrap().len(), MAX_COOKIES_PER_SESSION);
     }
 }

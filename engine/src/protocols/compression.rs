@@ -17,6 +17,8 @@ struct BrotliDecoderState {
     decoder: brotli::DecompressorWriter<Vec<u8>>,
     pending_offset: usize,
     fed_any_bytes: bool,
+    total_out: u64,
+    failed: bool,
 }
 
 /// Maximum total decoded bytes allowed from a single zstd stream (64 MiB).
@@ -358,6 +360,8 @@ pub extern "C" fn znet_brotli_decoder_new() -> *mut c_void {
         decoder: brotli::DecompressorWriter::new(Vec::new(), 4096),
         pending_offset: 0,
         fed_any_bytes: false,
+        total_out: 0,
+        failed: false,
     })) as *mut c_void
 }
 
@@ -375,6 +379,10 @@ pub extern "C" fn znet_brotli_decoder_feed(
     }
     unsafe {
         let state = &mut *(handle as *mut BrotliDecoderState);
+        *out_produced = 0;
+        if state.failed {
+            return -2;
+        }
         let in_slice = if input_len > 0 {
             std::slice::from_raw_parts(input, input_len)
         } else {
@@ -384,7 +392,21 @@ pub extern "C" fn znet_brotli_decoder_feed(
 
         if !in_slice.is_empty() {
             state.fed_any_bytes = true;
+            let prev_len = state.decoder.get_ref().len();
             if state.decoder.write_all(in_slice).is_err() {
+                state.failed = true;
+                state.decoder.get_mut().clear();
+                state.pending_offset = 0;
+                return -2;
+            }
+            let new_len = state.decoder.get_ref().len();
+            state.total_out = state
+                .total_out
+                .saturating_add(new_len.saturating_sub(prev_len) as u64);
+            if state.total_out > ZSTD_MAX_DECODED_BYTES {
+                state.failed = true;
+                state.decoder.get_mut().clear();
+                state.pending_offset = 0;
                 return -2;
             }
         }
@@ -406,13 +428,29 @@ pub extern "C" fn znet_brotli_decoder_finish(handle: *mut c_void) -> c_int {
     }
     unsafe {
         let state = &mut *(handle as *mut BrotliDecoderState);
+        if state.failed {
+            return -2;
+        }
         if !state.fed_any_bytes {
             return 0;
         }
+        let prev_len = state.decoder.get_ref().len();
         if state.decoder.flush().is_err() {
+            state.failed = true;
             return -2;
         }
         if state.decoder.close().is_err() {
+            state.failed = true;
+            return -2;
+        }
+        let new_len = state.decoder.get_ref().len();
+        state.total_out = state
+            .total_out
+            .saturating_add(new_len.saturating_sub(prev_len) as u64);
+        if state.total_out > ZSTD_MAX_DECODED_BYTES {
+            state.failed = true;
+            state.decoder.get_mut().clear();
+            state.pending_offset = 0;
             return -2;
         }
         0
@@ -638,11 +676,15 @@ pub fn decompress_payload_for_values(values: &[&str], data: &[u8]) -> Result<Vec
 }
 
 fn decompress_one(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    let limit = ZSTD_MAX_DECODED_BYTES;
     let mut out = Vec::new();
     match encoding {
         "gzip" | "x-gzip" => {
-            let mut decoder = GzDecoder::new(data);
-            decoder.read_to_end(&mut out).map_err(|e| format!("Gzip decode error: {}", e))?;
+            let decoder = GzDecoder::new(data);
+            decoder
+                .take(limit + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("Gzip decode error: {}", e))?;
         }
         "deflate" => {
             // `Content-Encoding: deflate` is nominally RFC 1950 (zlib-wrapped),
@@ -650,27 +692,51 @@ fn decompress_one(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String> {
             // Detect the wrapper from the first two bytes; empty input keeps
             // the historical zlib path (a no-op decode either way).
             if data.len() < 2 || is_valid_zlib_header(&data[..2]) {
-                let mut decoder = ZlibDecoder::new(data);
-                decoder.read_to_end(&mut out).map_err(|e| format!("Deflate decode error: {}", e))?;
+                let decoder = ZlibDecoder::new(data);
+                decoder
+                    .take(limit + 1)
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("Deflate decode error: {}", e))?;
             } else {
-                let mut decoder = DeflateDecoder::new(data);
-                decoder.read_to_end(&mut out).map_err(|e| format!("Deflate decode error: {}", e))?;
+                let decoder = DeflateDecoder::new(data);
+                decoder
+                    .take(limit + 1)
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("Deflate decode error: {}", e))?;
             }
         }
         "br" => {
-            let mut decoder = BrotliReader::new(data, 4096);
-            decoder.read_to_end(&mut out).map_err(|e| format!("Brotli decode error: {}", e))?;
+            let decoder = BrotliReader::new(data, 4096);
+            decoder
+                .take(limit + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("Brotli decode error: {}", e))?;
         }
         "zstd" => {
-            let mut decoder = ZstdReaderInner::new(data).map_err(|e| format!("Zstd init error: {}", e))?;
-            decoder.read_to_end(&mut out).map_err(|e| format!("Zstd decode error: {}", e))?;
+            let decoder = ZstdReaderInner::new(data).map_err(|e| format!("Zstd init error: {}", e))?;
+            decoder
+                .take(limit + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("Zstd decode error: {}", e))?;
         }
         "identity" | "" => {
+            if data.len() as u64 > limit {
+                return Err(format!(
+                    "Decompressed output exceeded maximum limit of {} bytes",
+                    limit
+                ));
+            }
             out.extend_from_slice(data);
         }
         unknown => {
             return Err(format!("Unsupported content encoding: {}", unknown));
         }
+    }
+    if out.len() as u64 > limit {
+        return Err(format!(
+            "Decompressed output exceeded maximum limit of {} bytes",
+            limit
+        ));
     }
     Ok(out)
 }
@@ -2747,5 +2813,11 @@ mod tests {
         );
         // Sticky failure: finish() must also fail.
         assert!(dec.finish(|_| {}).is_err());
+    }
+
+    #[test]
+    fn test_decompress_one_rejects_oversized_identity() {
+        let oversized = vec![0u8; (ZSTD_MAX_DECODED_BYTES as usize) + 1];
+        assert!(decompress_one("identity", &oversized).is_err());
     }
 }

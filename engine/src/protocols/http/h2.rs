@@ -731,13 +731,24 @@ impl<S: Read + Write> H2Session<S> {
                 } => {
                     if !data.is_empty() {
                         let len_u32 = data.len() as u32;
-                        let _ = self
+                        if let Err(e) = self
                             .stream
-                            .write_all(&H2Codec::create_window_update(0, len_u32));
-                        let _ = self
+                            .write_all(&H2Codec::create_window_update(0, len_u32))
+                        {
+                            self.goaway_received = true;
+                            return Err(format!("h2 connection WINDOW_UPDATE write failed: {}", e));
+                        }
+                        if let Err(e) = self
                             .stream
-                            .write_all(&H2Codec::create_window_update(stream_id, len_u32));
-                        let _ = self.stream.flush();
+                            .write_all(&H2Codec::create_window_update(stream_id, len_u32))
+                        {
+                            self.goaway_received = true;
+                            return Err(format!("h2 stream WINDOW_UPDATE write failed: {}", e));
+                        }
+                        if let Err(e) = self.stream.flush() {
+                            self.goaway_received = true;
+                            return Err(format!("h2 WINDOW_UPDATE flush failed: {}", e));
+                        }
                     }
 
                     if let Some(st) = self.active_streams.get_mut(&stream_id) {

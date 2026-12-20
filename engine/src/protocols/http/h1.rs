@@ -37,12 +37,23 @@ enum ParserState {
     Finished,
 }
 
+/// Maximum buffered HTTP/1.1 response header block size (64 KiB).
+const MAX_HEADER_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum buffered HTTP/1.1 chunk size line length (4 KiB).
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 4 * 1024;
+/// Maximum total buffered HTTP/1.1 chunk trailer bytes (64 KiB).
+const MAX_TRAILER_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum number of interim 1xx informational responses (excluding 101) per request.
+const MAX_INTERIM_RESPONSES: usize = 8;
+
 /// A robust, zero-allocation-where-possible HTTP/1.1 response parser and state machine.
 pub struct Http1ResponseParser {
     state: ParserState,
     buffer: Vec<u8>,
     keep_alive: bool,
     is_head: bool,
+    interim_count: usize,
+    trailers_bytes: usize,
 }
 
 impl Default for Http1ResponseParser {
@@ -65,6 +76,8 @@ impl Http1ResponseParser {
             buffer: Vec::with_capacity(4096),
             keep_alive: true,
             is_head,
+            interim_count: 0,
+            trailers_bytes: 0,
         }
     }
 
@@ -74,6 +87,8 @@ impl Http1ResponseParser {
         self.buffer.clear();
         self.keep_alive = true;
         self.is_head = false;
+        self.interim_count = 0;
+        self.trailers_bytes = 0;
     }
 
     /// Feed incoming network bytes into the parser.
@@ -89,6 +104,9 @@ impl Http1ResponseParser {
 
                     match resp.parse(&self.buffer) {
                         Ok(httparse::Status::Complete(header_len)) => {
+                            if header_len > MAX_HEADER_BUFFER_BYTES {
+                                return Err("HTTP response headers exceeded maximum size");
+                            }
                             let status = resp.code.ok_or("Missing HTTP status code")?;
                             let reason = resp.reason.unwrap_or("").to_string();
 
@@ -103,8 +121,13 @@ impl Http1ResponseParser {
                                 let raw_val = String::from_utf8_lossy(h.value);
                                 let val = raw_val.trim().to_string();
 
-                                if name.eq_ignore_ascii_case("transfer-encoding") && val.to_ascii_lowercase().contains("chunked") {
-                                    is_chunked = true;
+                                if name.eq_ignore_ascii_case("transfer-encoding") {
+                                    if raw_val.split(',').any(|t| {
+                                        t.trim_matches(|c| c == ' ' || c == '\t')
+                                            .eq_ignore_ascii_case("chunked")
+                                    }) {
+                                        is_chunked = true;
+                                    }
                                 } else if name.eq_ignore_ascii_case("content-length") {
                                     // RFC 9110 §8.6: a Content-Length value may be a
                                     // comma-separated list, and repeated headers are
@@ -135,10 +158,13 @@ impl Http1ResponseParser {
                                         }
                                     }
                                 } else if name.eq_ignore_ascii_case("connection") {
-                                    if val.eq_ignore_ascii_case("close") {
-                                        conn_close = true;
-                                    } else if val.eq_ignore_ascii_case("keep-alive") {
-                                        conn_keep_alive = true;
+                                    for token in raw_val.split(',') {
+                                        let t = token.trim_matches(|c| c == ' ' || c == '\t');
+                                        if t.eq_ignore_ascii_case("close") {
+                                            conn_close = true;
+                                        } else if t.eq_ignore_ascii_case("keep-alive") {
+                                            conn_keep_alive = true;
+                                        }
                                     }
                                 }
                                 headers.push((name, val));
@@ -157,6 +183,10 @@ impl Http1ResponseParser {
                             // Switching Protocols) have no body and are followed by another response
                             // on the same connection. Drain the interim header block and keep reading.
                             if (100..200).contains(&status) && status != 101 {
+                                self.interim_count += 1;
+                                if self.interim_count > MAX_INTERIM_RESPONSES {
+                                    return Err("Too many interim 1xx HTTP responses");
+                                }
                                 self.buffer.drain(0..header_len);
                                 self.state = ParserState::AwaitingHeaders;
                                 self.keep_alive = true;
@@ -215,6 +245,9 @@ impl Http1ResponseParser {
                             }
                         }
                         Ok(httparse::Status::Partial) => {
+                            if self.buffer.len() > MAX_HEADER_BUFFER_BYTES {
+                                return Err("HTTP response headers exceeded maximum size");
+                            }
                             results.push(Http1FeedResult::NeedMoreData);
                             break;
                         }
@@ -249,6 +282,9 @@ impl Http1ResponseParser {
                         ChunkState::ReadSize => {
                             // Find "\r\n" terminating the chunk-size line
                             if let Some(pos) = find_crlf(&self.buffer) {
+                                if pos > MAX_CHUNK_SIZE_LINE_BYTES {
+                                    return Err("HTTP chunk size line exceeded maximum size");
+                                }
                                 let line = &self.buffer[..pos];
                                 // Chunk size may be followed by optional chunk extensions: ";foo=bar"
                                 let size_str = match line.split(|&b| b == b';').next() {
@@ -267,6 +303,9 @@ impl Http1ResponseParser {
                                     *state = ChunkState::ReadData(chunk_size);
                                 }
                             } else {
+                                if self.buffer.len() > MAX_CHUNK_SIZE_LINE_BYTES {
+                                    return Err("HTTP chunk size line exceeded maximum size");
+                                }
                                 results.push(Http1FeedResult::NeedMoreData);
                                 break;
                             }
@@ -308,15 +347,23 @@ impl Http1ResponseParser {
                             // Trailers terminate on an empty line "\r\n"
                             if self.buffer.starts_with(b"\r\n") {
                                 self.buffer.drain(0..2);
+                                self.trailers_bytes = 0;
                                 self.state = ParserState::Finished;
                                 results.push(Http1FeedResult::Complete {
                                     keep_alive: self.keep_alive,
                                 });
                                 break;
                             } else if let Some(pos) = find_crlf(&self.buffer) {
+                                self.trailers_bytes = self.trailers_bytes.saturating_add(pos + 2);
+                                if self.trailers_bytes > MAX_TRAILER_BUFFER_BYTES {
+                                    return Err("HTTP chunk trailers exceeded maximum size");
+                                }
                                 // Skip trailer line
                                 self.buffer.drain(0..pos + 2);
                             } else {
+                                if self.trailers_bytes.saturating_add(self.buffer.len()) > MAX_TRAILER_BUFFER_BYTES {
+                                    return Err("HTTP chunk trailers exceeded maximum size");
+                                }
                                 results.push(Http1FeedResult::NeedMoreData);
                                 break;
                             }
@@ -858,5 +905,63 @@ mod tests {
         assert_eq!(host_authority("2001:db8::1", 8443, true), "[2001:db8::1]:8443");
         assert_eq!(host_authority("[::1]", 80, false), "[::1]");
         assert_eq!(host_authority("[::1]", 8080, false), "[::1]:8080");
+    }
+
+    #[test]
+    fn test_h1_header_buffer_cap() {
+        let mut parser = Http1ResponseParser::new();
+        let mut big = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        big.resize(MAX_HEADER_BUFFER_BYTES + 1, b'A');
+        assert_eq!(
+            parser.feed(&big),
+            Err("HTTP response headers exceeded maximum size")
+        );
+    }
+
+    #[test]
+    fn test_h1_interim_1xx_limit() {
+        let mut parser = Http1ResponseParser::new();
+        let interim = b"HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n";
+        for _ in 0..MAX_INTERIM_RESPONSES {
+            assert_eq!(parser.feed(interim), Ok(vec![Http1FeedResult::NeedMoreData]));
+        }
+        assert_eq!(
+            parser.feed(interim),
+            Err("Too many interim 1xx HTTP responses")
+        );
+    }
+
+    #[test]
+    fn test_h1_chunk_size_and_trailer_caps() {
+        let mut p1 = Http1ResponseParser::new();
+        assert!(p1.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").is_ok());
+        let big_size = vec![b'0'; MAX_CHUNK_SIZE_LINE_BYTES + 1];
+        assert_eq!(
+            p1.feed(&big_size),
+            Err("HTTP chunk size line exceeded maximum size")
+        );
+
+        let mut p2 = Http1ResponseParser::new();
+        assert!(p2.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n").is_ok());
+        let big_trailer = vec![b'X'; MAX_TRAILER_BUFFER_BYTES + 1];
+        assert_eq!(
+            p2.feed(&big_trailer),
+            Err("HTTP chunk trailers exceeded maximum size")
+        );
+    }
+
+    #[test]
+    fn test_h1_connection_and_te_token_lists() {
+        let mut parser = Http1ResponseParser::new();
+        let raw = b"HTTP/1.1 200 OK\r\nConnection: Upgrade, close\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+        let events = parser.feed(raw).expect("parse token lists");
+        assert!(matches!(
+            events[0],
+            Http1FeedResult::HeadersParsed {
+                is_chunked: true,
+                keep_alive: false,
+                ..
+            }
+        ));
     }
 }
