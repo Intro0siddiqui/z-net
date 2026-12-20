@@ -920,6 +920,84 @@ pub extern "C" fn net_pool_clear_session(engine_handle: NetEngineHandle, session
     NS_OK
 }
 
+/// Configure per-session proxy override.
+/// mode: 0 = Default (clear override, fall back to global/env),
+///       1 = NoProxy (force Direct, ignoring global/env),
+///       2 = Custom (http_proxy / https_proxy / no_proxy),
+///       3 = Auto (PAC script).
+#[no_mangle]
+pub extern "C" fn net_session_set_proxy(
+    engine_handle: NetEngineHandle,
+    session_id: u64,
+    mode: i32,
+    http_proxy: *const c_char,
+    https_proxy: *const c_char,
+    no_proxy: *const c_char,
+    pac_script: *const c_char,
+) -> i32 {
+    if engine_handle.is_null() {
+        return NS_ERROR_FAILURE;
+    }
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
+    let opt_str = |ptr: *const c_char| -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    match mode {
+        0 => {
+            engine.http_engine.clear_session_proxy(session_id);
+            NS_OK
+        }
+        1 => {
+            engine.http_engine.set_session_proxy(session_id, None);
+            NS_OK
+        }
+        2 | 3 => {
+            let http_rule = opt_str(http_proxy)
+                .and_then(|s| protocols::proxy::parse_proxy_str(&s, protocols::proxy::ProxyScheme::Http));
+            let https_rule = opt_str(https_proxy)
+                .and_then(|s| protocols::proxy::parse_proxy_str(&s, protocols::proxy::ProxyScheme::Http))
+                .or_else(|| http_rule.clone());
+            let no_proxy_list = opt_str(no_proxy)
+                .map(|s| {
+                    s.split(',')
+                        .map(|h| h.trim().to_string())
+                        .filter(|h| !h.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let pac = if mode == 3 { opt_str(pac_script) } else { None };
+            let cfg = protocols::proxy::ProxyConfig {
+                http_proxy: http_rule,
+                https_proxy: https_rule,
+                no_proxy: no_proxy_list,
+                pac_script: pac,
+            };
+            engine.http_engine.set_session_proxy(session_id, Some(cfg));
+            NS_OK
+        }
+        _ => NS_ERROR_FAILURE,
+    }
+}
+
+/// Remove any per-session proxy override, reverting the session to global/env proxy settings.
+#[no_mangle]
+pub extern "C" fn net_session_clear_proxy(engine_handle: NetEngineHandle, session_id: u64) -> i32 {
+    if engine_handle.is_null() {
+        return NS_ERROR_FAILURE;
+    }
+    let engine = unsafe { &*(engine_handle as *const NetEngine) };
+    engine.http_engine.clear_session_proxy(session_id);
+    NS_OK
+}
+
 #[repr(C)]
 pub struct ZNetHttpStreamCallbacks {
     pub user_data: *mut c_void,
@@ -1966,5 +2044,60 @@ mod tests {
         write_all_to_ring(&ring, payload);
         let received = reader.join().unwrap();
         assert_eq!(received.as_slice(), payload);
+    }
+}
+
+#[cfg(test)]
+mod session_proxy_ffi_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn net_session_set_proxy_null_and_invalid_mode() {
+        assert_eq!(
+            net_session_set_proxy(std::ptr::null_mut(), 1, 0, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()),
+            NS_ERROR_FAILURE
+        );
+        assert_eq!(net_session_clear_proxy(std::ptr::null_mut(), 1), NS_ERROR_FAILURE);
+
+        let handle = net_engine_create();
+        assert!(!handle.is_null());
+        assert_eq!(
+            net_session_set_proxy(handle, 1, 99, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()),
+            NS_ERROR_FAILURE
+        );
+        net_engine_destroy(handle);
+    }
+
+    #[test]
+    fn net_session_set_proxy_roundtrip_and_bypass() {
+        let handle = net_engine_create();
+        assert!(!handle.is_null());
+        let http_p = CString::new("http://10.0.0.2:8080").unwrap();
+        let https_p = CString::new("socks5://10.0.0.3:1080").unwrap();
+        let no_p = CString::new("local.test, .corp.example").unwrap();
+
+        assert_eq!(
+            net_session_set_proxy(handle, 5, 2, http_p.as_ptr(), https_p.as_ptr(), no_p.as_ptr(), std::ptr::null()),
+            NS_OK
+        );
+        let engine = unsafe { &*(handle as *const NetEngine) };
+        let r_http = engine.http_engine.resolve_proxy_for_session(5, "http://example.org/", "example.org", false);
+        assert_eq!((r_http.scheme, r_http.host.as_str(), r_http.port), (protocols::proxy::ProxyScheme::Http, "10.0.0.2", 8080));
+        let r_https = engine.http_engine.resolve_proxy_for_session(5, "https://example.org/", "example.org", true);
+        assert_eq!((r_https.scheme, r_https.host.as_str(), r_https.port), (protocols::proxy::ProxyScheme::Socks5, "10.0.0.3", 1080));
+        let r_bypass = engine.http_engine.resolve_proxy_for_session(5, "https://a.corp.example/", "a.corp.example", true);
+        assert_eq!(r_bypass.scheme, protocols::proxy::ProxyScheme::Direct);
+
+        // Mode 1 = NoProxy
+        assert_eq!(
+            net_session_set_proxy(handle, 5, 1, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()),
+            NS_OK
+        );
+        let r_direct = engine.http_engine.resolve_proxy_for_session(5, "https://example.org/", "example.org", true);
+        assert_eq!(r_direct.scheme, protocols::proxy::ProxyScheme::Direct);
+
+        assert_eq!(net_session_clear_proxy(handle, 5), NS_OK);
+        net_engine_destroy(handle);
     }
 }

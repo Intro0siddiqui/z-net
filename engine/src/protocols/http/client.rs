@@ -259,6 +259,7 @@ pub struct HttpClientEngine {
     pub cookie_jar: Arc<CookieJar>,
     pub manage_cookies: std::sync::atomic::AtomicBool,
     pub proxy_config: Option<ProxyConfig>,
+    pub session_proxies: std::sync::RwLock<std::collections::HashMap<u64, Option<ProxyConfig>>>,
     pub alt_svc_registry: Arc<AltSvcRegistry>,
     pub dns_resolver: Arc<DnsResolver>,
 }
@@ -277,6 +278,7 @@ impl HttpClientEngine {
             cookie_jar: Arc::new(CookieJar::new()),
             manage_cookies: std::sync::atomic::AtomicBool::new(true),
             proxy_config: Some(ProxyConfig::from_env()),
+            session_proxies: std::sync::RwLock::new(std::collections::HashMap::new()),
             alt_svc_registry: {
                 let registry = AltSvcRegistry::new();
                 if let Some(path) = AltSvcRegistry::default_persist_path() {
@@ -805,6 +807,60 @@ impl HttpClientEngine {
             cache.clear_session(session_id);
         }
         self.cookie_jar.clear_session(session_id);
+        if let Ok(mut proxies) = self.session_proxies.write() {
+            proxies.remove(&session_id);
+        }
+    }
+
+    /// Set a per-session proxy override.
+    /// `Some(cfg)` forces that `ProxyConfig`; `None` explicitly disables proxying (`Direct`),
+    /// bypassing any global environment proxy configuration.
+    pub fn set_session_proxy(&self, session_id: u64, config: Option<ProxyConfig>) {
+        if let Ok(mut proxies) = self.session_proxies.write() {
+            proxies.insert(session_id, config);
+        }
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.clear_session(session_id);
+        }
+        self.h2_pool.clear_session(session_id);
+    }
+
+    /// Remove any per-session proxy override, reverting the session to the global `proxy_config`.
+    pub fn clear_session_proxy(&self, session_id: u64) {
+        if let Ok(mut proxies) = self.session_proxies.write() {
+            proxies.remove(&session_id);
+        }
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.clear_session(session_id);
+        }
+        self.h2_pool.clear_session(session_id);
+    }
+
+    /// Resolve the effective proxy rule for a given session and target URL/host.
+    pub fn resolve_proxy_for_session(
+        &self,
+        session_id: u64,
+        url: &str,
+        host: &str,
+        is_tls: bool,
+    ) -> ProxyRule {
+        let direct = ProxyRule {
+            scheme: ProxyScheme::Direct,
+            host: String::new(),
+            port: 0,
+        };
+        if let Ok(proxies) = self.session_proxies.read() {
+            if let Some(entry) = proxies.get(&session_id) {
+                return match entry {
+                    Some(cfg) => cfg.resolve(url, host, is_tls),
+                    None => direct,
+                };
+            }
+        }
+        self.proxy_config
+            .as_ref()
+            .map(|pc| pc.resolve(url, host, is_tls))
+            .unwrap_or(direct)
     }
 
     fn prepare_h2_options(
@@ -1201,16 +1257,8 @@ impl HttpClientEngine {
         perf.host = host.clone();
         perf.path_prefix = truncate_path(&path_and_query);
 
-        // Resolve proxy configuration
-        let proxy_rule = self
-            .proxy_config
-            .as_ref()
-            .map(|pc| pc.resolve(&options.url, &host, is_tls))
-            .unwrap_or(ProxyRule {
-                scheme: ProxyScheme::Direct,
-                host: String::new(),
-                port: 0,
-            });
+        // Resolve per-session (or fallback global) proxy configuration
+        let proxy_rule = self.resolve_proxy_for_session(options.session_id, &options.url, &host, is_tls);
 
         let resolved_proxy = match proxy_rule.scheme {
             ProxyScheme::Direct => None,
@@ -3114,5 +3162,72 @@ mod tests {
         assert!(resp.body.is_empty());
         assert_eq!(resp.headers.get("content-encoding").map(String::as_str), Some("gzip"));
         assert_eq!(resp.headers.get("content-length").map(String::as_str), Some("0"));
+    }
+}
+
+#[cfg(test)]
+mod session_proxy_tests {
+    use super::*;
+    use crate::protocols::proxy::{parse_proxy_str, ProxyConfig, ProxyScheme};
+    use crate::protocols::tls::{BoringSessionStore, TlsFingerprintProfile};
+
+    fn make_engine_with_global_proxy(http_url: Option<&str>) -> HttpClientEngine {
+        let store = Arc::new(BoringSessionStore::in_memory());
+        let tls = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).expect("tls config"));
+        let mut engine = HttpClientEngine::new(tls);
+        engine.proxy_config = http_url.map(|u| ProxyConfig {
+            http_proxy: parse_proxy_str(u, ProxyScheme::Http),
+            https_proxy: parse_proxy_str(u, ProxyScheme::Http),
+            no_proxy: vec![],
+            pac_script: None,
+        });
+        engine
+    }
+
+    #[test]
+    fn session_proxy_default_falls_back_to_global() {
+        let engine = make_engine_with_global_proxy(Some("http://global.proxy:8080"));
+        let rule = engine.resolve_proxy_for_session(42, "https://example.com/", "example.com", true);
+        assert_eq!(rule.scheme, ProxyScheme::Http);
+        assert_eq!(rule.host, "global.proxy");
+        assert_eq!(rule.port, 8080);
+    }
+
+    #[test]
+    fn session_proxy_no_proxy_overrides_global_env() {
+        let engine = make_engine_with_global_proxy(Some("http://global.proxy:8080"));
+        engine.set_session_proxy(7, None);
+        let rule = engine.resolve_proxy_for_session(7, "https://example.com/", "example.com", true);
+        assert_eq!(rule.scheme, ProxyScheme::Direct);
+        // Other sessions still inherit global
+        let other = engine.resolve_proxy_for_session(8, "https://example.com/", "example.com", true);
+        assert_eq!(other.host, "global.proxy");
+    }
+
+    #[test]
+    fn session_proxy_isolation_and_clear() {
+        let engine = make_engine_with_global_proxy(Some("http://global.proxy:8080"));
+        let cfg1 = ProxyConfig {
+            http_proxy: parse_proxy_str("http://p1.local:3128/", ProxyScheme::Http),
+            https_proxy: parse_proxy_str("socks5://p1.local:1080", ProxyScheme::Socks5),
+            no_proxy: vec!["internal.corp".to_string()],
+            pac_script: None,
+        };
+        engine.set_session_proxy(1, Some(cfg1));
+        engine.set_session_proxy(2, None);
+
+        let r1_http = engine.resolve_proxy_for_session(1, "http://example.com/", "example.com", false);
+        assert_eq!((r1_http.scheme, r1_http.host.as_str(), r1_http.port), (ProxyScheme::Http, "p1.local", 3128));
+        let r1_tls = engine.resolve_proxy_for_session(1, "https://example.com/", "example.com", true);
+        assert_eq!((r1_tls.scheme, r1_tls.host.as_str(), r1_tls.port), (ProxyScheme::Socks5, "p1.local", 1080));
+        let r1_bypass = engine.resolve_proxy_for_session(1, "https://internal.corp/", "internal.corp", true);
+        assert_eq!(r1_bypass.scheme, ProxyScheme::Direct);
+
+        let r2 = engine.resolve_proxy_for_session(2, "https://example.com/", "example.com", true);
+        assert_eq!(r2.scheme, ProxyScheme::Direct);
+
+        engine.clear_session_proxy(1);
+        let r1_after = engine.resolve_proxy_for_session(1, "https://example.com/", "example.com", true);
+        assert_eq!(r1_after.host, "global.proxy");
     }
 }

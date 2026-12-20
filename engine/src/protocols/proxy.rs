@@ -252,7 +252,7 @@ pub fn parse_pac_rule_first(rstr: &str) -> Option<ProxyRule> {
     None
 }
 
-fn parse_proxy_str(raw: &str, default_scheme: ProxyScheme) -> Option<ProxyRule> {
+pub fn parse_proxy_str(raw: &str, default_scheme: ProxyScheme) -> Option<ProxyRule> {
     let mut s = raw.trim();
     let scheme = if let Some(rest) = s.strip_prefix("socks5://") {
         s = rest;
@@ -270,6 +270,7 @@ fn parse_proxy_str(raw: &str, default_scheme: ProxyScheme) -> Option<ProxyRule> 
         default_scheme
     };
 
+    let s = s.trim_end_matches('/');
     let colon = s.rfind(':')?;
     let host = s[..colon].to_string();
     let port: u16 = s[colon + 1..].parse().ok()?;
