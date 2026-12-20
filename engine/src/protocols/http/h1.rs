@@ -122,11 +122,19 @@ impl Http1ResponseParser {
                                 let val = raw_val.trim().to_string();
 
                                 if name.eq_ignore_ascii_case("transfer-encoding") {
-                                    if raw_val.split(',').any(|t| {
-                                        t.trim_matches(|c| c == ' ' || c == '\t')
-                                            .eq_ignore_ascii_case("chunked")
-                                    }) {
-                                        is_chunked = true;
+                                    for part in raw_val.split(',') {
+                                        let token = part.trim_matches(|c| c == ' ' || c == '\t');
+                                        if token.is_empty() {
+                                            continue;
+                                        }
+                                        if is_chunked {
+                                            // RFC 9112 §6.3: chunked must be the final transfer
+                                            // coding and appear at most once.
+                                            return Err("Invalid Transfer-Encoding header: chunked must be final");
+                                        }
+                                        if token.eq_ignore_ascii_case("chunked") {
+                                            is_chunked = true;
+                                        }
                                     }
                                 } else if name.eq_ignore_ascii_case("content-length") {
                                     // RFC 9110 §8.6: a Content-Length value may be a

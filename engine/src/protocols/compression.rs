@@ -13,11 +13,35 @@ use std::sync::Arc;
 use brotli::Decompressor as BrotliReader;
 use zstd::stream::Decoder as ZstdReaderInner;
 
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    total_written: u64,
+    limit: u64,
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next = self.total_written.saturating_add(data.len() as u64);
+        if next > self.limit {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "brotli decoded output limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        self.total_written = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct BrotliDecoderState {
-    decoder: brotli::DecompressorWriter<Vec<u8>>,
+    decoder: brotli::DecompressorWriter<BoundedVecWriter>,
     pending_offset: usize,
     fed_any_bytes: bool,
-    total_out: u64,
     failed: bool,
 }
 
@@ -357,10 +381,16 @@ fn drain_buffered_output(buf: &mut Vec<u8>, pending_offset: &mut usize, out_slic
 #[no_mangle]
 pub extern "C" fn znet_brotli_decoder_new() -> *mut c_void {
     Box::into_raw(Box::new(BrotliDecoderState {
-        decoder: brotli::DecompressorWriter::new(Vec::new(), 4096),
+        decoder: brotli::DecompressorWriter::new(
+            BoundedVecWriter {
+                buf: Vec::new(),
+                total_written: 0,
+                limit: ZSTD_MAX_DECODED_BYTES,
+            },
+            4096,
+        ),
         pending_offset: 0,
         fed_any_bytes: false,
-        total_out: 0,
         failed: false,
     })) as *mut c_void
 }
@@ -392,27 +422,16 @@ pub extern "C" fn znet_brotli_decoder_feed(
 
         if !in_slice.is_empty() {
             state.fed_any_bytes = true;
-            let prev_len = state.decoder.get_ref().len();
             if state.decoder.write_all(in_slice).is_err() {
                 state.failed = true;
-                state.decoder.get_mut().clear();
-                state.pending_offset = 0;
-                return -2;
-            }
-            let new_len = state.decoder.get_ref().len();
-            state.total_out = state
-                .total_out
-                .saturating_add(new_len.saturating_sub(prev_len) as u64);
-            if state.total_out > ZSTD_MAX_DECODED_BYTES {
-                state.failed = true;
-                state.decoder.get_mut().clear();
+                state.decoder.get_mut().buf.clear();
                 state.pending_offset = 0;
                 return -2;
             }
         }
 
         let produced = drain_buffered_output(
-            state.decoder.get_mut(),
+            &mut state.decoder.get_mut().buf,
             &mut state.pending_offset,
             out_slice,
         );
@@ -434,22 +453,9 @@ pub extern "C" fn znet_brotli_decoder_finish(handle: *mut c_void) -> c_int {
         if !state.fed_any_bytes {
             return 0;
         }
-        let prev_len = state.decoder.get_ref().len();
-        if state.decoder.flush().is_err() {
+        if state.decoder.flush().is_err() || state.decoder.close().is_err() {
             state.failed = true;
-            return -2;
-        }
-        if state.decoder.close().is_err() {
-            state.failed = true;
-            return -2;
-        }
-        let new_len = state.decoder.get_ref().len();
-        state.total_out = state
-            .total_out
-            .saturating_add(new_len.saturating_sub(prev_len) as u64);
-        if state.total_out > ZSTD_MAX_DECODED_BYTES {
-            state.failed = true;
-            state.decoder.get_mut().clear();
+            state.decoder.get_mut().buf.clear();
             state.pending_offset = 0;
             return -2;
         }

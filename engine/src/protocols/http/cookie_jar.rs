@@ -183,8 +183,12 @@ impl CookieJar {
             if ts <= 0 {
                 Some(now.checked_sub(Duration::from_secs(1)).unwrap_or(now))
             } else {
-                let dur = Duration::from_secs(ts as u64);
-                SystemTime::UNIX_EPOCH.checked_add(dur)
+                let raw_exp = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(ts as u64));
+                let max_exp = now.checked_add(Duration::from_secs(MAX_COOKIE_AGE_SECS));
+                match (raw_exp, max_exp) {
+                    (Some(r), Some(m)) => Some(r.min(m)),
+                    (r, _) => r,
+                }
             }
         } else {
             None // Session cookie
