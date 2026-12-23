@@ -1879,9 +1879,371 @@ pub extern "C" fn net_ws_decode_frame(
     }
 }
 
+// ============================================================
+// RFC 6455 WebSocket TCP/TLS Transport C ABI (HTTP/1.1 ALPN)
+// ============================================================
+
+enum WsTransport {
+    Plain(TcpStream),
+    Tls(crate::protocols::tls::BoringTcpStream),
+}
+
+impl WsTransport {
+    fn send_all(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => {
+                stream.write_all(data)?;
+                stream.flush()?;
+                Ok(data.len())
+            }
+            Self::Tls(tls) => {
+                tls.write_all(data)?;
+                tls.flush()?;
+                Ok(data.len())
+            }
+        }
+    }
+
+    fn recv(&mut self, out: &mut [u8], timeout_ms: u32) -> Result<usize, isize> {
+        let res = if timeout_ms == 0 {
+            match self {
+                Self::Plain(stream) => {
+                    let _ = stream.set_nonblocking(true);
+                    let r = stream.read(out);
+                    let _ = stream.set_nonblocking(false);
+                    r
+                }
+                Self::Tls(tls) => {
+                    let _ = tls.get_ref().set_nonblocking(true);
+                    let r = tls.read(out);
+                    let _ = tls.get_ref().set_nonblocking(false);
+                    r
+                }
+            }
+        } else {
+            let dur = Some(std::time::Duration::from_millis(timeout_ms as u64));
+            match self {
+                Self::Plain(stream) => {
+                    let _ = stream.set_read_timeout(dur);
+                    stream.read(out)
+                }
+                Self::Tls(tls) => {
+                    let _ = tls.get_ref().set_read_timeout(dur);
+                    tls.read(out)
+                }
+            }
+        };
+
+        match res {
+            Ok(n) => Ok(n),
+            Err(ref e)
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+            {
+                Err(-5)
+            }
+            Err(_) => Err(-2),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::Plain(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            Self::Tls(tls) => {
+                let _ = tls.shutdown();
+                let _ = tls.get_ref().shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
+struct WsRegistry {
+    next_handle: i64,
+    conns: HashMap<i64, Arc<std::sync::Mutex<WsTransport>>>,
+}
+
+fn ws_registry() -> &'static std::sync::Mutex<WsRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<WsRegistry>> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        std::sync::Mutex::new(WsRegistry {
+            next_handle: 1,
+            conns: HashMap::new(),
+        })
+    })
+}
+
+fn ws_tls_config() -> Result<Arc<BoringTlsConfig>, String> {
+    static TLS_CFG: std::sync::OnceLock<Result<Arc<BoringTlsConfig>, String>> =
+        std::sync::OnceLock::new();
+    TLS_CFG
+        .get_or_init(|| {
+            let store = Arc::new(BoringSessionStore::new_default());
+            BoringTlsConfig::new_with_alpn(
+                TlsFingerprintProfile::Chrome,
+                store,
+                b"\x08http/1.1",
+            )
+            .map(Arc::new)
+        })
+        .clone()
+}
+
+/// Open a fail-closed WebSocket TCP or TLS (HTTP/1.1 ALPN only) connection.
+///
+/// Returns an opaque handle `> 0` on success, or negative error code:
+/// - `-1`: invalid argument (null/empty host, invalid UTF-8, port 0)
+/// - `-2`: DNS resolution or TCP connect failed
+/// - `-3`: TLS handshake, peer verification, or ALPN check failed (fail-closed)
+/// - `-4`: connect timeout
+#[no_mangle]
+pub extern "C" fn net_ws_connect(
+    host_ptr: *const u8,
+    host_len: usize,
+    port: u16,
+    use_tls: i32,
+    timeout_ms: u32,
+) -> i64 {
+    if host_ptr.is_null() || host_len == 0 || port == 0 {
+        return -1;
+    }
+    let host_bytes = unsafe { from_raw_parts(host_ptr, host_len) };
+    let host = match std::str::from_utf8(host_bytes) {
+        Ok(h) if !h.is_empty() => h,
+        _ => return -1,
+    };
+
+    let addrs = match format!("{}:{}", host, port).to_socket_addrs() {
+        Ok(a) => a,
+        Err(_) => return -2,
+    };
+
+    let mut stream = None;
+    let mut saw_timeout = false;
+    for addr in addrs {
+        let res = if timeout_ms > 0 {
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(timeout_ms as u64))
+        } else {
+            TcpStream::connect(addr)
+        };
+        match res {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(ref e) if e.kind() == ErrorKind::TimedOut => {
+                saw_timeout = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    let stream = match stream {
+        Some(s) => s,
+        None => return if saw_timeout { -4 } else { -2 },
+    };
+
+    let _ = stream.set_nodelay(true);
+    if timeout_ms > 0 {
+        let dur = Some(std::time::Duration::from_millis(timeout_ms as u64));
+        let _ = stream.set_read_timeout(dur);
+        let _ = stream.set_write_timeout(dur);
+    }
+
+    let transport = if use_tls != 0 {
+        let cfg = match ws_tls_config() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[z-net] net_ws_connect TLS config init failed: {}", e);
+                return -3;
+            }
+        };
+        let tls = match cfg.connect_blocking(host, stream, None) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "[z-net] net_ws_connect TLS handshake/verify failed for {}:{}: {}",
+                    host, port, e
+                );
+                return -3;
+            }
+        };
+        // Fail closed if server somehow negotiated anything other than http/1.1.
+        if let Some(alpn) = tls.ssl().selected_alpn_protocol() {
+            if alpn != b"http/1.1" {
+                eprintln!(
+                    "[z-net] net_ws_connect rejected non-http/1.1 ALPN for {}:{}",
+                    host, port
+                );
+                return -3;
+            }
+        }
+        WsTransport::Tls(tls)
+    } else {
+        WsTransport::Plain(stream)
+    };
+
+    let mut reg = match ws_registry().lock() {
+        Ok(r) => r,
+        Err(_) => return -2,
+    };
+    let handle = reg.next_handle;
+    reg.next_handle = reg.next_handle.checked_add(1).unwrap_or(1);
+    reg.conns
+        .insert(handle, Arc::new(std::sync::Mutex::new(transport)));
+    handle
+}
+
+/// Send raw bytes over a WebSocket transport handle.
+///
+/// Returns bytes sent (`>= 0`) on success, `-1` on invalid handle/arg, or `-2` on I/O error.
+#[no_mangle]
+pub extern "C" fn net_ws_send_raw(handle: i64, data_ptr: *const u8, data_len: usize) -> isize {
+    if handle <= 0 || (data_len > 0 && data_ptr.is_null()) {
+        return -1;
+    }
+    if data_len == 0 {
+        // Still validate handle exists.
+        let exists = ws_registry()
+            .lock()
+            .map(|r| r.conns.contains_key(&handle))
+            .unwrap_or(false);
+        return if exists { 0 } else { -1 };
+    }
+    let conn = {
+        let reg = match ws_registry().lock() {
+            Ok(r) => r,
+            Err(_) => return -1,
+        };
+        match reg.conns.get(&handle) {
+            Some(c) => c.clone(),
+            None => return -1,
+        }
+    };
+    let data = unsafe { from_raw_parts(data_ptr, data_len) };
+    let mut guard = match conn.lock() {
+        Ok(g) => g,
+        Err(_) => return -2,
+    };
+    match guard.send_all(data) {
+        Ok(n) => n as isize,
+        Err(_) => -2,
+    }
+}
+
+/// Receive raw bytes from a WebSocket transport handle.
+///
+/// Returns:
+/// - `> 0`: bytes read
+/// - `0`: clean EOF
+/// - `-5`: timeout / would-block
+/// - `-1`: invalid handle or invalid argument
+/// - `-2`: I/O error
+#[no_mangle]
+pub extern "C" fn net_ws_recv_raw(
+    handle: i64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    timeout_ms: u32,
+) -> isize {
+    if handle <= 0 || out_ptr.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let conn = {
+        let reg = match ws_registry().lock() {
+            Ok(r) => r,
+            Err(_) => return -1,
+        };
+        match reg.conns.get(&handle) {
+            Some(c) => c.clone(),
+            None => return -1,
+        }
+    };
+    let out = unsafe { from_raw_parts_mut(out_ptr, out_cap) };
+    let mut guard = match conn.lock() {
+        Ok(g) => g,
+        Err(_) => return -2,
+    };
+    match guard.recv(out, timeout_ms) {
+        Ok(n) => n as isize,
+        Err(code) => code,
+    }
+}
+
+/// Close and release a WebSocket transport handle.
+///
+/// Returns `0` on success, or `-1` if the handle is invalid.
+#[no_mangle]
+pub extern "C" fn net_ws_close_conn(handle: i64) -> i32 {
+    if handle <= 0 {
+        return -1;
+    }
+    let removed = match ws_registry().lock() {
+        Ok(mut reg) => reg.conns.remove(&handle),
+        Err(_) => return -1,
+    };
+    match removed {
+        Some(conn) => {
+            if let Ok(mut guard) = conn.lock() {
+                guard.shutdown();
+            }
+            0
+        }
+        None => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ws_transport_validation_and_loopback_roundtrip() {
+        use std::net::TcpListener;
+
+        // Invalid host / port rejections
+        assert_eq!(net_ws_connect(std::ptr::null(), 0, 80, 0, 100), -1);
+        assert_eq!(net_ws_connect(b"".as_ptr(), 0, 80, 0, 100), -1);
+        assert_eq!(net_ws_connect(b"127.0.0.1".as_ptr(), 9, 0, 0, 100), -1);
+
+        // Invalid handle rejections
+        let mut buf = [0u8; 64];
+        assert_eq!(net_ws_send_raw(0, b"hi".as_ptr(), 2), -1);
+        assert_eq!(net_ws_send_raw(999_999, b"hi".as_ptr(), 2), -1);
+        assert_eq!(net_ws_recv_raw(0, buf.as_mut_ptr(), buf.len(), 10), -1);
+        assert_eq!(net_ws_recv_raw(999_999, buf.as_mut_ptr(), buf.len(), 10), -1);
+        assert_eq!(net_ws_close_conn(0), -1);
+        assert_eq!(net_ws_close_conn(999_999), -1);
+
+        // Loopback plaintext TCP roundtrip
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 64];
+            let n = conn.read(&mut req).expect("server read");
+            assert_eq!(&req[..n], b"ping-ws");
+            conn.write_all(b"pong-ws").expect("server write");
+            conn.flush().expect("server flush");
+        });
+
+        let host = b"127.0.0.1";
+        let handle = net_ws_connect(host.as_ptr(), host.len(), port, 0, 1000);
+        assert!(handle > 0, "expected valid handle, got {}", handle);
+
+        let sent = net_ws_send_raw(handle, b"ping-ws".as_ptr(), 7);
+        assert_eq!(sent, 7);
+
+        let recvd = net_ws_recv_raw(handle, buf.as_mut_ptr(), buf.len(), 1000);
+        assert_eq!(recvd, 7);
+        assert_eq!(&buf[..7], b"pong-ws");
+
+        assert_eq!(net_ws_close_conn(handle), 0);
+        // Double close fails with -1
+        assert_eq!(net_ws_close_conn(handle), -1);
+
+        server.join().expect("server join");
+    }
 
     #[test]
     fn engine_configures_boring_tls_profile() {

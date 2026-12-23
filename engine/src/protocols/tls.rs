@@ -252,6 +252,14 @@ impl BoringTlsConfig {
         profile: TlsFingerprintProfile,
         session_store: Arc<BoringSessionStore>,
     ) -> Result<Self, String> {
+        Self::new_with_alpn(profile, session_store, ALPN_H2_HTTP11)
+    }
+
+    pub fn new_with_alpn(
+        profile: TlsFingerprintProfile,
+        session_store: Arc<BoringSessionStore>,
+        alpn_wire: &[u8],
+    ) -> Result<Self, String> {
         let mut builder = SslConnector::builder(SslMethod::tls())
             .map_err(|e| format!("BoringSSL connector builder failed: {}", e))?;
 
@@ -274,7 +282,7 @@ impl BoringTlsConfig {
             .map_err(|e| format!("BoringSSL max proto failed: {}", e))?;
 
         builder
-            .set_alpn_protos(ALPN_H2_HTTP11)
+            .set_alpn_protos(alpn_wire)
             .map_err(|e| format!("BoringSSL ALPN failed: {}", e))?;
 
         builder.enable_ocsp_stapling();
