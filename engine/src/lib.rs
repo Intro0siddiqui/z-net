@@ -1718,6 +1718,167 @@ pub extern "C" fn net_quic_migrate(
     NS_OK
 }
 
+// ============================================================
+// RFC 6455 WebSocket Framing & Handshake C ABI
+// ============================================================
+
+/// Build an RFC 6455 HTTP/1.1 Upgrade client handshake request into `out_buf`.
+///
+/// Returns bytes written (`> 0`) on success, or negative error code on failure.
+#[no_mangle]
+pub extern "C" fn net_ws_build_handshake(
+    host_ptr: *const u8,
+    host_len: usize,
+    path_ptr: *const u8,
+    path_len: usize,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if host_ptr.is_null() || key_ptr.is_null() || out_buf.is_null() {
+        return -1;
+    }
+    if path_len > 0 && path_ptr.is_null() {
+        return -1;
+    }
+    let host_bytes = unsafe { from_raw_parts(host_ptr, host_len) };
+    let path_bytes = if path_len == 0 {
+        &[]
+    } else {
+        unsafe { from_raw_parts(path_ptr, path_len) }
+    };
+    let key_bytes = unsafe { from_raw_parts(key_ptr, key_len) };
+    let out = unsafe { from_raw_parts_mut(out_buf, out_cap) };
+
+    let (Ok(host), Ok(path), Ok(key)) = (
+        std::str::from_utf8(host_bytes),
+        std::str::from_utf8(path_bytes),
+        std::str::from_utf8(key_bytes),
+    ) else {
+        return -1;
+    };
+
+    match crate::protocols::websocket::rfc6455::build_handshake_request(host, path, key, out) {
+        Ok(written) => written as isize,
+        Err(e) => e.to_c_error(),
+    }
+}
+
+/// Verify a server's `Sec-WebSocket-Accept` header against the client's `Sec-WebSocket-Key`.
+///
+/// Returns `1` if valid, `0` if invalid, or `< 0` on error.
+#[no_mangle]
+pub extern "C" fn net_ws_verify_accept(
+    key_ptr: *const u8,
+    key_len: usize,
+    accept_ptr: *const u8,
+    accept_len: usize,
+) -> i32 {
+    if key_ptr.is_null() || accept_ptr.is_null() {
+        return -1;
+    }
+    let key_bytes = unsafe { from_raw_parts(key_ptr, key_len) };
+    let accept_bytes = unsafe { from_raw_parts(accept_ptr, accept_len) };
+    let (Ok(key), Ok(accept)) = (
+        std::str::from_utf8(key_bytes),
+        std::str::from_utf8(accept_bytes),
+    ) else {
+        return -1;
+    };
+
+    match crate::protocols::websocket::rfc6455::verify_accept_key(key, accept) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(e) => e.to_c_error() as i32,
+    }
+}
+
+/// Encode a masked client-to-server RFC 6455 WebSocket frame into `out_buf`.
+///
+/// Returns total bytes written (`> 0`) on success, or negative error code on failure.
+#[no_mangle]
+pub extern "C" fn net_ws_encode_frame(
+    opcode: u8,
+    fin: u8,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    mask_key_ptr: *const u8,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if mask_key_ptr.is_null() || out_buf.is_null() {
+        return -1;
+    }
+    if payload_len > 0 && payload_ptr.is_null() {
+        return -1;
+    }
+    let payload = if payload_len == 0 {
+        &[]
+    } else {
+        unsafe { from_raw_parts(payload_ptr, payload_len) }
+    };
+    let mask_slice = unsafe { from_raw_parts(mask_key_ptr, 4) };
+    let mask_key = [mask_slice[0], mask_slice[1], mask_slice[2], mask_slice[3]];
+    let out = unsafe { from_raw_parts_mut(out_buf, out_cap) };
+
+    match crate::protocols::websocket::rfc6455::encode_client_frame(
+        opcode,
+        fin != 0,
+        payload,
+        mask_key,
+        out,
+    ) {
+        Ok(written) => written as isize,
+        Err(e) => e.to_c_error(),
+    }
+}
+
+/// Decode a single unmasked server-to-client RFC 6455 WebSocket frame.
+///
+/// Returns total bytes consumed from `in_ptr` (`> 0`) on success, `0` if
+/// incomplete (need more data), or `< 0` on protocol/argument error.
+#[no_mangle]
+pub extern "C" fn net_ws_decode_frame(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_opcode: *mut u8,
+    out_fin: *mut u8,
+    out_payload_ptr: *mut u8,
+    out_payload_cap: usize,
+    out_payload_len: *mut usize,
+) -> isize {
+    if in_ptr.is_null()
+        || out_opcode.is_null()
+        || out_fin.is_null()
+        || out_payload_len.is_null()
+    {
+        return -1;
+    }
+    if out_payload_cap > 0 && out_payload_ptr.is_null() {
+        return -1;
+    }
+    let input = unsafe { from_raw_parts(in_ptr, in_len) };
+    let out_payload = if out_payload_cap == 0 {
+        &mut []
+    } else {
+        unsafe { from_raw_parts_mut(out_payload_ptr, out_payload_cap) }
+    };
+
+    match crate::protocols::websocket::rfc6455::decode_server_frame(input, out_payload) {
+        Ok(None) => 0,
+        Ok(Some(meta)) => {
+            unsafe {
+                *out_opcode = meta.opcode;
+                *out_fin = if meta.fin { 1 } else { 0 };
+                *out_payload_len = meta.payload_len;
+            }
+            meta.bytes_consumed as isize
+        }
+        Err(e) => e.to_c_error(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
