@@ -374,8 +374,13 @@ impl NetEngine {
             ref mut connections,
             ref conn_body_rings,
             ref body_rings,
+            ref quic_conns,
             ..
         } = *state;
+
+        if connections.is_empty() && quic_conns.is_empty() {
+            return 0;
+        }
 
         // 1. Check for paused connections that can be resumed (Low Watermark: 50%)
         for (conn_id, &ring_id) in conn_body_rings.iter() {
@@ -401,7 +406,12 @@ impl NetEngine {
 
         match proactor.poll(timeout) {
             Ok(_) => 0,
-            Err(_) => -1,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => -2,
+            Err(e) => {
+                eprintln!("[z-net] NetEngine::poll fatal proactor error: {}", e);
+                -1
+            }
         }
     }
 }
@@ -2565,6 +2575,14 @@ mod tests {
         write_all_to_ring(&ring, payload);
         let received = reader.join().unwrap();
         assert_eq!(received.as_slice(), payload);
+    }
+
+    #[test]
+    fn net_poll_empty_engine_returns_zero() {
+        let engine = net_engine_create();
+        assert!(!engine.is_null());
+        assert_eq!(net_poll(engine, 10), 0);
+        net_engine_destroy(engine);
     }
 }
 
