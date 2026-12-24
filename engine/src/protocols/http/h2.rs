@@ -51,18 +51,19 @@ impl Default for H2StreamPriority {
     }
 }
 
-/// Returns the full browser initial SETTINGS pairs for `profile`.
-pub fn browser_settings_pairs(profile: H2FingerprintProfile) -> [(u16, u32); 6] {
+/// Returns the browser initial SETTINGS pairs for `profile`.
+/// Chrome 134 sends 4 settings: HEADER_TABLE_SIZE, ENABLE_PUSH,
+/// INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE (omitting MAX_CONCURRENT_STREAMS
+/// and MAX_FRAME_SIZE).
+pub fn browser_settings_pairs(profile: H2FingerprintProfile) -> Vec<(u16, u32)> {
     match profile {
-        H2FingerprintProfile::Chrome => [
+        H2FingerprintProfile::Chrome => vec![
             (settings_id::HEADER_TABLE_SIZE, 65_536),
             (settings_id::ENABLE_PUSH, 0),
-            (settings_id::MAX_CONCURRENT_STREAMS, 1_000),
             (settings_id::INITIAL_WINDOW_SIZE, 6_291_456),
-            (settings_id::MAX_FRAME_SIZE, 16_384),
             (settings_id::MAX_HEADER_LIST_SIZE, 262_144),
         ],
-        H2FingerprintProfile::Firefox => [
+        H2FingerprintProfile::Firefox => vec![
             (settings_id::HEADER_TABLE_SIZE, 65_536),
             (settings_id::ENABLE_PUSH, 0),
             (settings_id::MAX_CONCURRENT_STREAMS, 100),
@@ -73,7 +74,7 @@ pub fn browser_settings_pairs(profile: H2FingerprintProfile) -> [(u16, u32); 6] 
     }
 }
 
-/// Build an RFC 7540 SETTINGS frame containing all 6 browser settings.
+/// Build an RFC 7540 SETTINGS frame containing the profile's browser settings.
 pub fn build_browser_settings_frame(profile: H2FingerprintProfile) -> Vec<u8> {
     let pairs = browser_settings_pairs(profile);
     let payload_len = pairs.len() * 6;
@@ -424,13 +425,50 @@ impl<S: Read + Write> H2Session<S> {
 
         let max_frame_size = self.peer_max_frame_size;
         let has_body = options.body.as_ref().map_or(false, |b| !b.is_empty());
-        for frame in build_headers_frames_with_priority(
-            stream_id,
-            &header_block,
-            !has_body,
-            max_frame_size,
-            priority,
-        ) {
+        let header_frames = if self.profile == H2FingerprintProfile::Chrome {
+            // Chrome no longer sets the deprecated RFC 7540 PRIORITY flag (0x20) on HEADERS frames.
+            let max_payload = (max_frame_size as usize).max(16_384);
+            let first_len = header_block.len().min(max_payload);
+            let is_single = first_len == header_block.len();
+            let mut frame_flags = 0u8;
+            if !has_body {
+                frame_flags |= flags::END_STREAM;
+            }
+            if is_single {
+                frame_flags |= flags::END_HEADERS;
+            }
+            let mut first_frame = Vec::with_capacity(9 + first_len);
+            first_frame.push(((first_len >> 16) & 0xFF) as u8);
+            first_frame.push(((first_len >> 8) & 0xFF) as u8);
+            first_frame.push((first_len & 0xFF) as u8);
+            first_frame.push(frame_type::HEADERS);
+            first_frame.push(frame_flags);
+            first_frame.extend_from_slice(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
+            first_frame.extend_from_slice(&header_block[..first_len]);
+
+            let mut frames = vec![first_frame];
+            let mut offset = first_len;
+            while offset < header_block.len() {
+                let end = (offset + max_payload).min(header_block.len());
+                let is_last = end == header_block.len();
+                frames.push(H2Codec::create_continuation_frame(
+                    stream_id,
+                    &header_block[offset..end],
+                    is_last,
+                ));
+                offset = end;
+            }
+            frames
+        } else {
+            build_headers_frames_with_priority(
+                stream_id,
+                &header_block,
+                !has_body,
+                max_frame_size,
+                priority,
+            )
+        };
+        for frame in header_frames {
             self.stream
                 .write_all(&frame)
                 .map_err(|e| format!("h2 headers write failed: {}", e))?;
@@ -1314,7 +1352,7 @@ mod tests {
         .expect("h2 request");
 
         let (settings, win_update, pseudo_order) = server_thread.join().expect("server join");
-        assert_eq!(settings, browser_settings_pairs(H2FingerprintProfile::Chrome).to_vec());
+        assert_eq!(settings, browser_settings_pairs(H2FingerprintProfile::Chrome));
         assert_eq!(win_update, 15_663_105);
         assert_eq!(
             pseudo_order,

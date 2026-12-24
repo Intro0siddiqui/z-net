@@ -190,6 +190,20 @@ impl BoringSessionStore {
     }
 }
 
+/// RFC 8879 Brotli certificate decompression support for Chrome TLS ClientHello.
+struct BrotliCertCompressor;
+
+impl boring::ssl::CertificateCompressor for BrotliCertCompressor {
+    const ALGORITHM: boring::ssl::CertificateCompressionAlgorithm =
+        boring::ssl::CertificateCompressionAlgorithm::BROTLI;
+    const CAN_COMPRESS: bool = false;
+    const CAN_DECOMPRESS: bool = true;
+
+    fn decompress<W: std::io::Write>(&self, input: &[u8], output: &mut W) -> std::io::Result<()> {
+        brotli::BrotliDecompress(&mut std::io::Cursor::new(input), output)
+    }
+}
+
 pub struct BoringTlsConfig {
     connector: SslConnector,
     pub profile: TlsFingerprintProfile,
@@ -201,6 +215,12 @@ pub struct BoringTlsConfig {
 impl BoringTlsConfig {
     /// Build a `boring::ssl::SslContextBuilder` configured with system trust anchors and
     /// browser-like TLS fingerprinting for `quiche::Config::with_boring_ssl_ctx_builder`.
+    ///
+    /// Note on BoringSSL crate API limits (`boring` 4.22.0):
+    /// - `SSL_set_enable_ech_grease` is only exposed per-connection on `Ssl`, not on
+    ///   `SslContextBuilder`, so ECH GREASE cannot be set on the QUIC context builder.
+    /// - `SSL_add_application_settings` (ALPS) is present in BoringSSL's `ssl.h` on `SSL*`,
+    ///   but is not wrapped by `boring` 4.22.0 (and `boring-sys` is not a direct dep).
     pub fn build_quic_ssl_context_builder(&self) -> Result<boring::ssl::SslContextBuilder, String> {
         let mut builder = boring::ssl::SslContextBuilder::new(SslMethod::tls())
             .map_err(|e| format!("BoringSSL QUIC context builder failed: {}", e))?;
@@ -217,8 +237,21 @@ impl BoringTlsConfig {
 
         let _ = builder.set_min_proto_version(Some(SslVersion::TLS1_3));
         let _ = builder.set_max_proto_version(Some(SslVersion::TLS1_3));
-        builder.set_grease_enabled(true);
-        builder.set_permute_extensions(self.profile == TlsFingerprintProfile::Chrome);
+        builder.enable_ocsp_stapling();
+        builder.enable_signed_cert_timestamps();
+
+        let (ciphers, sigalgs, grease, permute) = match self.profile {
+            TlsFingerprintProfile::Chrome => (CHROME_CIPHERS, CHROME_SIGALGS, true, true),
+            TlsFingerprintProfile::Firefox => (FIREFOX_CIPHERS, FIREFOX_SIGALGS, false, false),
+        };
+        builder.set_grease_enabled(grease);
+        builder.set_permute_extensions(permute);
+        let _ = builder.set_cipher_list(ciphers);
+        let _ = builder.set_sigalgs_list(sigalgs);
+        if self.profile == TlsFingerprintProfile::Chrome {
+            let _ = builder.add_certificate_compression_algorithm(BrotliCertCompressor);
+        }
+
         let _ = builder.set_curves_list("X25519MLKEM768:X25519Kyber768Draft00:X25519:P-256:P-384");
         builder.set_verify(boring::ssl::SslVerifyMode::PEER);
         let _ = builder.set_alpn_protos(b"\x02h3");
@@ -315,6 +348,9 @@ impl BoringTlsConfig {
 
         builder.set_grease_enabled(grease);
         builder.set_permute_extensions(permute);
+        if profile == TlsFingerprintProfile::Chrome {
+            let _ = builder.add_certificate_compression_algorithm(BrotliCertCompressor);
+        }
 
         builder
             .set_cipher_list(ciphers)

@@ -399,8 +399,8 @@ impl Http3Client {
 
         let mut h3_headers = Vec::with_capacity(4 + options.headers.len());
         h3_headers.push(quiche::h3::Header::new(b":method", options.method.as_bytes()));
-        h3_headers.push(quiche::h3::Header::new(b":scheme", url.scheme().as_bytes()));
         h3_headers.push(quiche::h3::Header::new(b":authority", authority.as_bytes()));
+        h3_headers.push(quiche::h3::Header::new(b":scheme", url.scheme().as_bytes()));
         h3_headers.push(quiche::h3::Header::new(b":path", path_and_query.as_bytes()));
         for (k, v) in &options.headers {
             h3_headers.push(quiche::h3::Header::new(
