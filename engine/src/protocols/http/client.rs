@@ -1058,7 +1058,7 @@ impl HttpClientEngine {
         let mut is_revalidating = false;
         let mut reval_options: Option<HttpRequestOptions> = None;
 
-        let cache_lookup = if let Ok(mut cache) = self.http_cache.lock() {
+        let cache_lookup = if let Ok(cache) = self.http_cache.lock() {
             cache.lookup(
                 options.session_id,
                 &options.method,
@@ -2003,7 +2003,7 @@ mod tests {
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
 
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/chunked", port);
         let opts = HttpRequestOptions::new("GET", &url);
 
@@ -2080,7 +2080,7 @@ mod tests {
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
 
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/auth", port);
         let opts = HttpRequestOptions::new("GET", &url).with_session(42);
 
@@ -2117,7 +2117,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/video.mp4", port);
         let opts = HttpRequestOptions::new("GET", &url)
             .header("Range", "bytes=0-1023");
@@ -2148,7 +2148,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/stream", port);
         let opts = HttpRequestOptions::new("GET", &url);
 
@@ -2195,7 +2195,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/cookie_test", port);
         let parsed_url = Url::parse(&url).unwrap();
 
@@ -2230,7 +2230,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/multi_cookie", port);
         let parsed_url = Url::parse(&url).unwrap();
 
@@ -2314,7 +2314,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/gzip_stream", port);
         let opts = HttpRequestOptions::new("GET", &url);
 
@@ -2375,7 +2375,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/raw_gzip", port);
         let mut opts = HttpRequestOptions::new("GET", &url);
         opts.transparent_decompression = false;
@@ -2425,7 +2425,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         let url = format!("http://127.0.0.1:{}/alt_svc_test", port);
         let opts = HttpRequestOptions::new("GET", &url);
 
@@ -2587,7 +2587,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         client.alt_svc_registry.insert(
             "127.0.0.1",
             tcp_port,
@@ -2658,7 +2658,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
 
         // Register an active Alt-Svc H3 target on a blackholed port
         client
@@ -2772,7 +2772,7 @@ mod tests {
 
         let store = Arc::new(BoringSessionStore::in_memory());
         let tls_cfg = Arc::new(BoringTlsConfig::new(TlsFingerprintProfile::Chrome, store).unwrap());
-        let mut client = HttpClientEngine::new(tls_cfg);
+        let client = HttpClientEngine::new(tls_cfg);
         client.manage_cookies.store(false, std::sync::atomic::Ordering::Relaxed);
 
         let url = format!("http://127.0.0.1:{}/test", port);

@@ -227,7 +227,6 @@ struct Connection {
     #[allow(dead_code)]
     state: ConnState,
     is_paused: bool,
-    read_buf: [u8; MAX_BUFFER_SIZE],
     #[allow(dead_code)]
     write_buf: [u8; MAX_BUFFER_SIZE],
     host: String,
@@ -242,7 +241,6 @@ impl Connection {
             stream,
             state: ConnState::Connecting,
             is_paused: false,
-            read_buf: [0u8; MAX_BUFFER_SIZE],
             write_buf: [0u8; MAX_BUFFER_SIZE],
             host,
             port,

@@ -747,12 +747,9 @@ fn decompress_one(encoding: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Maximum total decoded bytes allowed from a single zlib/deflate stream (64 MiB).
-const ZLIB_MAX_DECODED_BYTES: u64 = ZSTD_MAX_DECODED_BYTES;
 /// Decoded byte threshold after which the expansion ratio guard is enforced (1 MiB).
+#[cfg(test)]
 const ZLIB_RATIO_CHECK_THRESHOLD: u64 = ZSTD_RATIO_CHECK_THRESHOLD;
-/// Maximum allowed output-to-input expansion ratio once past `ZLIB_RATIO_CHECK_THRESHOLD`.
-const ZLIB_MAX_EXPANSION_RATIO: u64 = ZSTD_MAX_EXPANSION_RATIO;
 
 /// Returns true when `header` (the first two stream bytes) is a valid
 /// RFC 1950 zlib header: CMF's low nibble CM == 8 (deflate) and the
@@ -802,14 +799,6 @@ struct StreamingZlibDecoder {
 }
 
 impl StreamingZlibDecoder {
-    fn new() -> Self {
-        Self::with_limits(
-            ZLIB_MAX_DECODED_BYTES,
-            ZLIB_RATIO_CHECK_THRESHOLD,
-            ZLIB_MAX_EXPANSION_RATIO,
-        )
-    }
-
     fn with_limits(
         max_decoded_bytes: u64,
         ratio_check_threshold: u64,
@@ -893,7 +882,6 @@ impl StreamingZlibDecoder {
             owned_pending = std::mem::take(&mut self.pending_header);
             &owned_pending
         } else {
-            owned_pending = Vec::new();
             input
         };
 
