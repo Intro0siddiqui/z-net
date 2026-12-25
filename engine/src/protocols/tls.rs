@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use boring::ssl::{
-    HandshakeError, MidHandshakeSslStream, Ssl, SslConnector, SslMethod, SslSession,
-    SslSessionCacheMode, SslStream, SslVersion,
+    HandshakeError, MidHandshakeSslStream, Ssl, SslConnector, SslInfoCallbackMode, SslMethod,
+    SslRef, SslSession, SslSessionCacheMode, SslStream, SslVersion,
 };
 use boring::x509::X509;
+use foreign_types::ForeignTypeRef;
 use compio_driver::op::Interest;
 use compio_driver::SharedFd;
 use socket2::Socket as Socket2;
@@ -59,6 +60,49 @@ const FIREFOX_SIGALGS: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecd
 const ALPN_H2_HTTP11: &[u8] = b"\x02h2\x08http/1.1";
 
 const DEFAULT_MAX_SESSION_ENTRIES: usize = 512;
+
+extern "C" {
+    // Verified in boring-sys-4.22.0/deps/boringssl/src/include/openssl/ssl.h:3006.
+    // Returns 1 on success, 0 on error.
+    // NOTE: SSL_set_alps_use_new_codepoint (ext 17613) does NOT exist in
+    // boring-sys-4.22.0 (nor 5.6.0); ALPS uses TLSEXT_TYPE_application_settings (17513).
+    fn SSL_add_application_settings(
+        ssl: *mut std::ffi::c_void,
+        proto: *const u8,
+        proto_len: usize,
+        settings: *const u8,
+        settings_len: usize,
+    ) -> std::ffi::c_int;
+}
+
+/// Enable BoringSSL ALPS (`application_settings`, ext 17513) for `proto` on `ssl`.
+/// Fails loudly on non-1 return values per AGENTS.md §14.
+fn add_application_settings(ssl: &SslRef, proto: &[u8], settings: &[u8]) -> Result<(), String> {
+    let settings_ptr = if settings.is_empty() {
+        std::ptr::null()
+    } else {
+        settings.as_ptr()
+    };
+    let rc = unsafe {
+        SSL_add_application_settings(
+            ssl.as_ptr().cast(),
+            proto.as_ptr(),
+            proto.len(),
+            settings_ptr,
+            settings.len(),
+        )
+    };
+    if rc != 1 {
+        let msg = format!(
+            "BoringSSL SSL_add_application_settings failed (rc={}) for proto {:?}",
+            rc,
+            String::from_utf8_lossy(proto)
+        );
+        log::error!("{}", msg);
+        return Err(msg);
+    }
+    Ok(())
+}
 
 /// Resolve default cache file path for persistent TLS session state.
 pub fn default_session_store_path(filename: &str) -> Option<PathBuf> {
@@ -209,6 +253,7 @@ pub struct BoringTlsConfig {
     pub profile: TlsFingerprintProfile,
     pub pq_enabled: bool,
     pub ech_grease_enabled: bool,
+    alpn_has_h2: bool,
     pub session_store: Arc<BoringSessionStore>,
 }
 
@@ -216,11 +261,9 @@ impl BoringTlsConfig {
     /// Build a `boring::ssl::SslContextBuilder` configured with system trust anchors and
     /// browser-like TLS fingerprinting for `quiche::Config::with_boring_ssl_ctx_builder`.
     ///
-    /// Note on BoringSSL crate API limits (`boring` 4.22.0):
-    /// - `SSL_set_enable_ech_grease` is only exposed per-connection on `Ssl`, not on
-    ///   `SslContextBuilder`, so ECH GREASE cannot be set on the QUIC context builder.
-    /// - `SSL_add_application_settings` (ALPS) is present in BoringSSL's `ssl.h` on `SSL*`,
-    ///   but is not wrapped by `boring` 4.22.0 (and `boring-sys` is not a direct dep).
+    /// Note: `SSL_set_enable_ech_grease` is only exposed per-`SSL*`, not on `SSL_CTX*`.
+    /// We enable it inside `set_info_callback` on `SslInfoCallbackMode::HANDSHAKE_START`,
+    /// which BoringSSL invokes in `do_start_connect` before `ssl_select_ech_config`.
     pub fn build_quic_ssl_context_builder(&self) -> Result<boring::ssl::SslContextBuilder, String> {
         let mut builder = boring::ssl::SslContextBuilder::new(SslMethod::tls())
             .map_err(|e| format!("BoringSSL QUIC context builder failed: {}", e))?;
@@ -255,6 +298,13 @@ impl BoringTlsConfig {
         let _ = builder.set_curves_list("X25519MLKEM768:X25519Kyber768Draft00:X25519:P-256:P-384");
         builder.set_verify(boring::ssl::SslVerifyMode::PEER);
         let _ = builder.set_alpn_protos(b"\x02h3");
+        if self.ech_grease_enabled {
+            builder.set_info_callback(|ssl, mode, _| {
+                if mode == SslInfoCallbackMode::HANDSHAKE_START {
+                    ssl.set_enable_ech_grease(true);
+                }
+            });
+        }
         Ok(builder)
     }
 
@@ -388,6 +438,7 @@ impl BoringTlsConfig {
             profile,
             pq_enabled,
             ech_grease_enabled: true,
+            alpn_has_h2: alpn_wire.windows(3).any(|w| w == b"\x02h2"),
             session_store,
         })
     }
@@ -408,6 +459,11 @@ impl BoringTlsConfig {
             let _ = ssl.set_ech_config_list(ech);
         } else if self.ech_grease_enabled {
             ssl.set_enable_ech_grease(true);
+        }
+
+        if self.alpn_has_h2 {
+            // Chrome sends empty ALPS settings for h2 by default when negotiating ext 17513.
+            add_application_settings(&ssl, b"h2", &[])?;
         }
 
         if let Some(der) = self.session_store.get(host) {

@@ -19,6 +19,9 @@ compio-driver = { version = "0.12.5", features = ["polling"] }
 [dependencies.boring]
 version = "4.16"
 
+[dependencies.foreign-types]
+version = "0.5"
+
 [dependencies.webpki-roots]
 version = "1.0"
 
