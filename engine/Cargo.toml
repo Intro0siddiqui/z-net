@@ -17,7 +17,7 @@ compio-driver = { version = "0.12.5", features = ["io-uring", "polling"] }
 compio-driver = { version = "0.12.5", features = ["polling"] }
 
 [dependencies.boring]
-version = "4.16"
+version = "5.6"
 
 [dependencies.foreign-types]
 version = "0.5"
@@ -51,7 +51,7 @@ version = "0.9.2"
 version = "0.3"
 
 [dependencies.quiche]
-version = "0.28"
+version = "0.30"
 default-features = false
 features = ["boringssl-boring-crate"]
 

@@ -62,10 +62,9 @@ const ALPN_H2_HTTP11: &[u8] = b"\x02h2\x08http/1.1";
 const DEFAULT_MAX_SESSION_ENTRIES: usize = 512;
 
 extern "C" {
-    // Verified in boring-sys-4.22.0/deps/boringssl/src/include/openssl/ssl.h:3006.
-    // Returns 1 on success, 0 on error.
-    // NOTE: SSL_set_alps_use_new_codepoint (ext 17613) does NOT exist in
-    // boring-sys-4.22.0 (nor 5.6.0); ALPS uses TLSEXT_TYPE_application_settings (17513).
+    // Verified in boring-sys-5.6.0/deps/boringssl/include/openssl/ssl.h:3651,3672.
+    // SSL_add_application_settings returns 1 on success, 0 on error.
+    // SSL_set_alps_use_new_codepoint returns void (defaults to true / ext 17613 in 5.6.0).
     fn SSL_add_application_settings(
         ssl: *mut std::ffi::c_void,
         proto: *const u8,
@@ -73,9 +72,11 @@ extern "C" {
         settings: *const u8,
         settings_len: usize,
     ) -> std::ffi::c_int;
+    fn SSL_set_alps_use_new_codepoint(ssl: *mut std::ffi::c_void, use_new: std::ffi::c_int);
 }
 
-/// Enable BoringSSL ALPS (`application_settings`, ext 17513) for `proto` on `ssl`.
+/// Enable BoringSSL ALPS (`application_settings`, new codepoint ext 17613 / 0x44cd)
+/// for `proto` on `ssl`.
 /// Fails loudly on non-1 return values per AGENTS.md §14.
 fn add_application_settings(ssl: &SslRef, proto: &[u8], settings: &[u8]) -> Result<(), String> {
     let settings_ptr = if settings.is_empty() {
@@ -83,6 +84,10 @@ fn add_application_settings(ssl: &SslRef, proto: &[u8], settings: &[u8]) -> Resu
     } else {
         settings.as_ptr()
     };
+    unsafe {
+        // Explicit even though boring-sys 5.6.0 defaults alps_use_new_codepoint to true.
+        SSL_set_alps_use_new_codepoint(ssl.as_ptr().cast(), 1);
+    }
     let rc = unsafe {
         SSL_add_application_settings(
             ssl.as_ptr().cast(),
@@ -462,7 +467,7 @@ impl BoringTlsConfig {
         }
 
         if self.alpn_has_h2 {
-            // Chrome sends empty ALPS settings for h2 by default when negotiating ext 17513.
+            // Chrome sends empty ALPS settings for h2 by default when negotiating ext 17613 (0x44cd).
             add_application_settings(&ssl, b"h2", &[])?;
         }
 
