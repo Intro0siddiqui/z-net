@@ -1915,7 +1915,8 @@ impl HttpClientEngine {
             let failed_before_send = err.starts_with("Invalid URL:")
                 || err.starts_with("quiche::h3::Config failed:")
                 || err.starts_with("quiche::h3::Connection failed:")
-                || err.starts_with("quiche::h3 send_request failed:");
+                || err.starts_with("quiche::h3 send_request failed:")
+                || err.contains("QpackDecompressionFailed");
             if !failed_before_send {
                 return false;
             }
