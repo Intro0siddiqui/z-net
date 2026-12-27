@@ -1406,6 +1406,8 @@ impl HttpClientEngine {
                                     return Err(e);
                                 }
                                 // Safe pre-header idempotent H3 failure; demoted origin and falling back to TCP/TLS.
+                                eprintln!("[ZNET-HE3] H3 fallback origin={}:{} err={}", host, port, e);
+                                perf.tcp_tls_ms = 0.0;
                             }
                         }
                     }

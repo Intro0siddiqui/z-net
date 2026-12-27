@@ -375,8 +375,11 @@ impl Http3Client {
 
         let mut h3_config = quiche::h3::Config::new()
             .map_err(|e| format!("quiche::h3::Config failed: {:?}", e))?;
-        h3_config.set_qpack_max_table_capacity(65536);
-        h3_config.set_qpack_blocked_streams(100);
+        // quiche 0.30.2 has no QPACK dynamic table decoder (Decoder::control() is a no-op),
+        // so advertising non-zero capacity causes Google/YouTube/googlevideo to fail with
+        // QpackDecompressionFailed and silently fall back to h2/h1.
+        h3_config.set_qpack_max_table_capacity(0);
+        h3_config.set_qpack_blocked_streams(0);
         h3_config.set_max_field_section_size(262144);
 
         let mut h3_conn = quiche::h3::Connection::with_transport(&mut state.conn, &h3_config)
