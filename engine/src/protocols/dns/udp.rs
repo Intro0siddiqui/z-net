@@ -71,7 +71,8 @@ pub fn resolve_query(
 
     for ns in nameservers {
         // Bind a dedicated ephemeral socket for this attempt to avoid port/NAT collisions
-        let sock = match UdpSocket::bind("0.0.0.0:0") {
+        let bind_addr = if ns.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let sock = match UdpSocket::bind(bind_addr) {
             Ok(s) => s,
             Err(e) => {
                 last_err = format!("Failed to bind ephemeral UDP socket: {}", e);
@@ -194,11 +195,11 @@ pub fn resolve_both_parallel(
 
 #[cfg(unix)]
 struct PendingDnsQuery {
-    record_type: DnsRecordType,
     txid: u16,
     query_bytes: Vec<u8>,
     ns_idx: usize,
     socket: Option<UdpSocket>,
+    deadline: std::time::Instant,
     last_err: String,
     result: Option<Result<Vec<DnsRecord>, String>>,
 }
@@ -209,11 +210,11 @@ impl PendingDnsQuery {
         let txid = next_txid();
         let query_bytes = DnsWireCodec::encode_query_with_edns(txid, hostname, record_type, 1232);
         Self {
-            record_type,
             txid,
             query_bytes,
             ns_idx: 0,
             socket: None,
+            deadline: std::time::Instant::now(),
             last_err: String::from("No nameservers available"),
             result: None,
         }
@@ -224,7 +225,8 @@ impl PendingDnsQuery {
         while self.ns_idx < nameservers.len() {
             let ns = &nameservers[self.ns_idx];
             self.ns_idx += 1;
-            let sock = match UdpSocket::bind("0.0.0.0:0") {
+            let bind_addr = if ns.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            let sock = match UdpSocket::bind(bind_addr) {
                 Ok(s) => s,
                 Err(e) => {
                     self.last_err = format!("Failed to bind ephemeral UDP socket: {}", e);
@@ -243,6 +245,7 @@ impl PendingDnsQuery {
                 self.last_err = format!("Failed to send DNS query to {}: {}", ns, e);
                 continue;
             }
+            self.deadline = std::time::Instant::now() + timeout;
             self.socket = Some(sock);
             return;
         }
@@ -300,42 +303,30 @@ fn resolve_both_poll_unix(
     q_a.send_next(nameservers, timeout);
     q_aaaa.send_next(nameservers, timeout);
 
-    let mut ns_deadline = Instant::now() + timeout;
     while q_a.result.is_none() || q_aaaa.result.is_none() {
         let now = Instant::now();
-        if now >= ns_deadline {
-            let mut retried = false;
-            if q_a.result.is_none() && q_a.socket.is_some() {
-                let ns = nameservers[q_a.ns_idx - 1];
-                q_a.last_err = format!("DNS UDP timeout from {}", ns);
-                q_a.send_next(nameservers, timeout);
-                if q_a.result.is_none() {
-                    retried = true;
-                }
-            }
-            if q_aaaa.result.is_none() && q_aaaa.socket.is_some() {
-                let ns = nameservers[q_aaaa.ns_idx - 1];
-                q_aaaa.last_err = format!("DNS UDP timeout from {}", ns);
-                q_aaaa.send_next(nameservers, timeout);
-                if q_aaaa.result.is_none() {
-                    retried = true;
-                }
-            }
-            if retried {
-                ns_deadline = Instant::now() + timeout;
-                continue;
-            }
-            break;
+        if q_a.result.is_none() && q_a.socket.is_some() && now >= q_a.deadline {
+            let ns = nameservers[q_a.ns_idx - 1];
+            q_a.last_err = format!("DNS UDP timeout from {}", ns);
+            q_a.send_next(nameservers, timeout);
+        }
+        if q_aaaa.result.is_none() && q_aaaa.socket.is_some() && now >= q_aaaa.deadline {
+            let ns = nameservers[q_aaaa.ns_idx - 1];
+            q_aaaa.last_err = format!("DNS UDP timeout from {}", ns);
+            q_aaaa.send_next(nameservers, timeout);
         }
 
         let mut fds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 2];
         let mut nfds: usize = 0;
         let mut slot_is_a = [false; 2];
+        let mut next_deadline: Option<Instant> = None;
+
         if q_a.result.is_none() {
             if let Some(ref s) = q_a.socket {
                 fds[nfds] = libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                 slot_is_a[nfds] = true;
                 nfds += 1;
+                next_deadline = Some(q_a.deadline);
             }
         }
         if q_aaaa.result.is_none() {
@@ -343,13 +334,19 @@ fn resolve_both_poll_unix(
                 fds[nfds] = libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                 slot_is_a[nfds] = false;
                 nfds += 1;
+                next_deadline = Some(match next_deadline {
+                    Some(d) => d.min(q_aaaa.deadline),
+                    None => q_aaaa.deadline,
+                });
             }
         }
         if nfds == 0 {
             break;
         }
 
-        let rem_ms = ns_deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32;
+        let rem_ms = next_deadline
+            .map(|d| d.saturating_duration_since(Instant::now()).as_millis().clamp(1, i32::MAX as u128) as i32)
+            .unwrap_or(1);
         // SAFETY: `fds[..nfds]` holds valid stack `pollfd` entries pointing to live sockets owned by `q_a`/`q_aaaa`.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, rem_ms) };
         if rc < 0 {
@@ -369,12 +366,14 @@ fn resolve_both_poll_unix(
             continue;
         }
         for i in 0..nfds {
-            if (fds[i].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
-                if slot_is_a[i] {
-                    q_a.on_readable(nameservers, timeout);
-                } else {
-                    q_aaaa.on_readable(nameservers, timeout);
-                }
+            let rev = fds[i].revents;
+            let q = if slot_is_a[i] { &mut q_a } else { &mut q_aaaa };
+            if (rev & (libc::POLLERR | libc::POLLHUP)) != 0 && (rev & libc::POLLIN) == 0 {
+                let ns = nameservers[q.ns_idx - 1];
+                q.last_err = format!("DNS UDP socket error/hangup from {}", ns);
+                q.send_next(nameservers, timeout);
+            } else if (rev & libc::POLLIN) != 0 {
+                q.on_readable(nameservers, timeout);
             }
         }
     }

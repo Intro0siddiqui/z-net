@@ -1063,6 +1063,7 @@ impl<S: Read + Write> SharedH2Session<S> {
 
         let mut headers_dispatched = false;
         let mut completed = false;
+        let mut shared_idle_backoff_ms: u64 = 1;
 
         while !completed {
             if is_cancelled() {
@@ -1079,8 +1080,7 @@ impl<S: Read + Write> SharedH2Session<S> {
             }
 
             if let Some(ring) = body_ring {
-                let mut shared_idle_backoff_ms: u64 = 1;
-        while ring.should_stop_reading() && !ring.is_closed.load(Ordering::Acquire) {
+                while ring.should_stop_reading() && !ring.is_closed.load(Ordering::Acquire) {
                     if is_cancelled() {
                         return Ok(headers_dispatched);
                     }
