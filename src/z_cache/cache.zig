@@ -5,9 +5,8 @@ const std = @import("std");
 const browserdb = @import("browserdb");
 
 fn getTimestamp() i64 {
-    var ts: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.REALTIME, &ts);
-    return ts.sec;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    return @intCast(std.Io.Timestamp.now(io, .real).toSeconds());
 }
 
 pub const HttpHeader = struct {

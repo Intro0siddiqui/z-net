@@ -5,7 +5,10 @@
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawSocket, RawSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -206,8 +209,14 @@ impl QuicHandshakeState {
         self.local_addr = new_local;
     }
 
+    #[cfg(unix)]
     pub fn raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
+    }
+
+    #[cfg(windows)]
+    pub fn raw_socket(&self) -> RawSocket {
+        self.socket.as_raw_socket()
     }
 
     pub fn flush_transmits(&mut self) {

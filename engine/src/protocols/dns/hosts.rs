@@ -2,9 +2,22 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 static HOSTS_CACHE: OnceLock<Mutex<HashMap<String, Vec<IpAddr>>>> = OnceLock::new();
+
+fn default_hosts_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        PathBuf::from(root).join("System32").join("drivers").join("etc").join("hosts")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/etc/hosts")
+    }
+}
 
 fn get_cache() -> &'static Mutex<HashMap<String, Vec<IpAddr>>> {
     HOSTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -22,8 +35,9 @@ pub fn lookup_hosts(hostname: &str) -> Option<Vec<IpAddr>> {
         }
     }
 
-    // Parse /etc/hosts and populate cache
-    if let Ok(content) = std::fs::read_to_string("/etc/hosts") {
+    // Parse system hosts file and populate cache
+    let hosts_path = default_hosts_path();
+    if let Ok(content) = std::fs::read_to_string(&hosts_path) {
         let parsed = parse_hosts_content(&content);
         if let Ok(mut guard) = cache.lock() {
             *guard = parsed;

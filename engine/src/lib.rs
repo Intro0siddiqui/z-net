@@ -131,14 +131,22 @@ impl BodyRingDescriptor {
     }
 
     pub fn signal_resume(&self) {
-        let pfd = self.pause_fd.load(Ordering::Acquire);
-        if pfd >= 0 {
-            let val: u64 = 1;
-            unsafe {
-                libc::write(pfd, &val as *const u64 as *const libc::c_void, 8);
+        #[cfg(unix)]
+        {
+            let pfd = self.pause_fd.load(Ordering::Acquire);
+            if pfd >= 0 {
+                let val: u64 = 1;
+                // SAFETY: `pfd` is a non-negative Unix fd (expected to be an eventfd/pipe
+                // owned by the caller), and `&val` points to 8 valid initialized bytes.
+                unsafe {
+                    libc::write(pfd, &val as *const u64 as *const libc::c_void, 8);
+                }
             }
         }
         self.futex_word.fetch_add(1, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        // SAFETY: `&self.futex_word` is a valid, properly aligned 32-bit atomic
+        // living for the duration of `&self`; null timeout is valid for FUTEX_WAKE.
         unsafe {
             libc::syscall(
                 libc::SYS_futex,
@@ -151,32 +159,72 @@ impl BodyRingDescriptor {
     }
 
     pub fn wait_drain(&self, timeout_ms: i32) {
-        let pfd = self.pause_fd.load(Ordering::Acquire);
-        if pfd >= 0 {
-            let mut pfd_poll = libc::pollfd {
-                fd: pfd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            unsafe {
-                libc::poll(&mut pfd_poll, 1, timeout_ms);
-                let mut val: u64 = 0;
-                libc::read(pfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+        #[cfg(target_os = "linux")]
+        {
+            let pfd = self.pause_fd.load(Ordering::Acquire);
+            if pfd >= 0 {
+                let mut pfd_poll = libc::pollfd {
+                    fd: pfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd_poll` is a valid 1-element array referencing a non-negative
+                // fd, and `val` is an initialized 8-byte stack buffer for draining the fd.
+                unsafe {
+                    libc::poll(&mut pfd_poll, 1, timeout_ms);
+                    let mut val: u64 = 0;
+                    libc::read(pfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+                }
+            } else {
+                let cur = self.futex_word.load(Ordering::Acquire);
+                let nsec = (timeout_ms.max(0) as i64 * 1_000_000).min(10_000_000);
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: nsec,
+                };
+                // SAFETY: `&self.futex_word` is a valid aligned `AtomicU32` for `&self`,
+                // and `&ts` points to a valid non-negative relative `timespec`.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_futex,
+                        &self.futex_word as *const AtomicU32,
+                        libc::FUTEX_WAIT,
+                        cur,
+                        &ts,
+                    );
+                }
             }
-        } else {
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let pfd = self.pause_fd.load(Ordering::Acquire);
+            if pfd >= 0 {
+                let mut pfd_poll = libc::pollfd {
+                    fd: pfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd_poll` is a valid 1-element array referencing a non-negative
+                // fd, and `val` is an initialized 8-byte stack buffer for draining the fd.
+                unsafe {
+                    libc::poll(&mut pfd_poll, 1, timeout_ms);
+                    let mut val: u64 = 0;
+                    libc::read(pfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+                }
+            } else {
+                let cur = self.futex_word.load(Ordering::Acquire);
+                let wait_ms = timeout_ms.clamp(0, 10) as u64;
+                if wait_ms > 0 && self.futex_word.load(Ordering::Acquire) == cur {
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
             let cur = self.futex_word.load(Ordering::Acquire);
-            let ts = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: (timeout_ms as i64 * 1_000_000).min(10_000_000),
-            };
-            unsafe {
-                libc::syscall(
-                    libc::SYS_futex,
-                    &self.futex_word as *const AtomicU32,
-                    libc::FUTEX_WAIT,
-                    cur,
-                    &ts,
-                );
+            let wait_ms = timeout_ms.clamp(0, 10) as u64;
+            if wait_ms > 0 && self.futex_word.load(Ordering::Acquire) == cur {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
             }
         }
     }

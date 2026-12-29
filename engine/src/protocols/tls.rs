@@ -111,17 +111,75 @@ fn add_application_settings(ssl: &SslRef, proto: &[u8], settings: &[u8]) -> Resu
 
 /// Resolve default cache file path for persistent TLS session state.
 pub fn default_session_store_path(filename: &str) -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("z-net").join(filename));
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("z-net").join(filename));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return Some(PathBuf::from(home).join("Library").join("Caches").join("z-net").join(filename));
+            }
+        }
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["LOCALAPPDATA", "APPDATA"] {
+            if let Ok(base) = std::env::var(var) {
+                if !base.is_empty() {
+                    return Some(PathBuf::from(base).join("z-net").join(filename));
+                }
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.is_empty() {
+                return Some(PathBuf::from(profile).join("AppData").join("Local").join("z-net").join(filename));
+            }
+        }
+        return None;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("z-net").join(filename));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return Some(PathBuf::from(home).join(".cache").join("z-net").join(filename));
+            }
+        }
+        return None;
+    }
+}
+
+/// Populate `store` with `/etc/ssl/certs/ca-certificates.crt` (when present on Unix)
+/// and the compiled-in Mozilla root certificates from `webpki-root-certs`.
+fn load_root_cas(store: &mut boring::x509::store::X509StoreBuilderRef) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Ok(pem) = std::fs::read("/etc/ssl/certs/ca-certificates.crt") {
+        if let Ok(certs) = X509::stack_from_pem(&pem) {
+            for cert in certs {
+                let _ = store.add_cert(&cert);
+            }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home).join(".cache").join("z-net").join(filename));
+    let mut loaded = 0usize;
+    for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        if let Ok(cert) = X509::from_der(der.as_ref()) {
+            if store.add_cert(&cert).is_ok() {
+                loaded += 1;
+            }
         }
     }
-    None
+    if loaded == 0 {
+        return Err("Failed to load any root CA certificates from webpki-root-certs".to_string());
+    }
+    Ok(())
 }
 
 /// Atomic file write helper with 0600 permissions on Unix.
@@ -274,14 +332,7 @@ impl BoringTlsConfig {
             .map_err(|e| format!("BoringSSL QUIC context builder failed: {}", e))?;
 
         let _ = builder.set_default_verify_paths();
-        if let Ok(pem) = std::fs::read("/etc/ssl/certs/ca-certificates.crt") {
-            if let Ok(certs) = X509::stack_from_pem(&pem) {
-                let store = builder.cert_store_mut();
-                for cert in certs {
-                    let _ = store.add_cert(cert);
-                }
-            }
-        }
+        load_root_cas(builder.cert_store_mut())?;
 
         let _ = builder.set_min_proto_version(Some(SslVersion::TLS1_3));
         let _ = builder.set_max_proto_version(Some(SslVersion::TLS1_3));
@@ -353,14 +404,7 @@ impl BoringTlsConfig {
 
         // Load system trust anchors
         let _ = builder.set_default_verify_paths();
-        if let Ok(pem) = std::fs::read("/etc/ssl/certs/ca-certificates.crt") {
-            if let Ok(certs) = X509::stack_from_pem(&pem) {
-                let store = builder.cert_store_mut();
-                for cert in certs {
-                    let _ = store.add_cert(cert);
-                }
-            }
-        }
+        load_root_cas(builder.cert_store_mut())?;
 
         builder
             .set_min_proto_version(Some(SslVersion::TLS1_2))

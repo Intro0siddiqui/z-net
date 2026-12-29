@@ -449,13 +449,9 @@ pub const WebSocketConnection = struct {
     }
 
     fn fillRandomBytes(buf: []u8) void {
-        const rc = std.posix.system.getrandom(buf.ptr, buf.len, 0);
-        if (rc == buf.len) return;
-        var ts: std.posix.timespec = undefined;
-        _ = std.posix.system.clock_gettime(.REALTIME, &ts);
-        const seed: u64 = @bitCast(ts.nsec);
-        var prng = std.Random.DefaultPrng.init(seed);
-        prng.random().bytes(buf);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var rng_impl: std.Random.IoSource = .{ .io = io };
+        rng_impl.interface().bytes(buf);
     }
 
     pub fn sendText(self: *WebSocketConnection, text: []const u8, allocator: Allocator) !void {
@@ -788,9 +784,9 @@ pub const WebSocketError = error{
 
 // Helper functions
 fn getCurrentTimestamp() u64 {
-    var ts: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.REALTIME, &ts);
-    return @as(u64, @intCast(@max(0, ts.sec))) * 1000 + @as(u64, @intCast(@divTrunc(ts.nsec, 1_000_000)));
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    return @intCast(@max(0, ms));
 }
 
 pub const WebSocketProtocolConfig = struct {

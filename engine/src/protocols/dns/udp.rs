@@ -16,9 +16,17 @@ fn next_txid() -> u16 {
     nanos ^ TXID_COUNTER.fetch_add(0x405b, Ordering::Relaxed)
 }
 
-/// Parse nameservers from /etc/resolv.conf, falling back to public DNS if empty.
+/// Parse system nameservers (`/etc/resolv.conf` on Unix), falling back to public DNS if unavailable.
 pub fn parse_nameservers() -> Vec<SocketAddr> {
-    parse_nameservers_from_file("/etc/resolv.conf")
+    #[cfg(unix)]
+    {
+        parse_nameservers_from_file("/etc/resolv.conf")
+    }
+    #[cfg(not(unix))]
+    {
+        // Non-Unix (Windows): `/etc/resolv.conf` does not exist; use public DNS fallback.
+        parse_nameservers_from_file("")
+    }
 }
 
 pub fn parse_nameservers_from_file(path: &str) -> Vec<SocketAddr> {

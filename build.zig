@@ -26,10 +26,14 @@ pub fn build(b: *std.Build) void {
             "--manifest-path", "engine/Cargo.toml",
         });
 
-    const rust_lib_path = if (target_triple) |triple|
-        b.path(b.fmt("engine/target/{s}/release/libz_net_engine.a", .{triple}))
+    const rust_lib_name = if (target.result.os.tag == .windows and target.result.abi == .msvc)
+        "z_net_engine.lib"
     else
-        b.path("engine/target/release/libz_net_engine.a");
+        "libz_net_engine.a";
+    const rust_lib_path = if (target_triple) |triple|
+        b.path(b.fmt("engine/target/{s}/release/{s}", .{ triple, rust_lib_name }))
+    else
+        b.path(b.fmt("engine/target/release/{s}", .{rust_lib_name}));
 
     // Module Definitions
     const comptime_safety = b.addModule("comptime_safety", .{

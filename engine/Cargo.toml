@@ -22,7 +22,7 @@ version = "5.6"
 [dependencies.foreign-types]
 version = "0.5"
 
-[dependencies.webpki-roots]
+[dependencies.webpki-root-certs]
 version = "1.0"
 
 [dependencies.log]
@@ -93,12 +93,12 @@ optional = true
 # libkrb5-dev / MIT Kerberos headers installed. Enable the
 # `enterprise-auth` feature to opt in to actual Kerberos AP-REQ /
 # Windows SSPI token generation.
-[dependencies.sspi]
+[target.'cfg(windows)'.dependencies.sspi]
 version = "0.10"
 optional = true
 features = ["tsssp"]
 
-[dependencies.libgssapi]
+[target.'cfg(unix)'.dependencies.libgssapi]
 version = "0.8"
 optional = true
 
