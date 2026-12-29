@@ -11,7 +11,9 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::windows::io::{AsRawSocket, RawSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(any(not(unix), test))]
+use std::time::Duration;
+use std::time::Instant;
 
 use quiche::h3::NameValue;
 
