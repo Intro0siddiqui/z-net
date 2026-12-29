@@ -16,6 +16,16 @@ use std::net::{TcpStream, UdpSocket};
 use compio_driver::{AsRawFd, Proactor};
 use crate::protocols::tls::{BoringSessionStore, BoringTlsConfig, TlsFingerprintProfile};
 
+/// Cached runtime check for `ZAWRA_NET_DEBUG` (enabled when set and not `"0"`).
+pub(crate) fn net_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ZAWRA_NET_DEBUG")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
 pub mod protocols {
     pub mod http;
     pub mod http3;
@@ -171,9 +181,11 @@ impl BodyRingDescriptor {
                 // SAFETY: `pfd_poll` is a valid 1-element array referencing a non-negative
                 // fd, and `val` is an initialized 8-byte stack buffer for draining the fd.
                 unsafe {
-                    libc::poll(&mut pfd_poll, 1, timeout_ms);
-                    let mut val: u64 = 0;
-                    libc::read(pfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+                    let rc = libc::poll(&mut pfd_poll, 1, timeout_ms);
+                    if rc > 0 && (pfd_poll.revents & libc::POLLIN) != 0 {
+                        let mut val: u64 = 0;
+                        libc::read(pfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+                    }
                 }
             } else {
                 let cur = self.futex_word.load(Ordering::Acquire);
@@ -207,9 +219,11 @@ impl BodyRingDescriptor {
                 // SAFETY: `pfd_poll` is a valid 1-element array referencing a non-negative
                 // fd, and `val` is an initialized 8-byte stack buffer for draining the fd.
                 unsafe {
-                    libc::poll(&mut pfd_poll, 1, timeout_ms);
-                    let mut val: u64 = 0;
-                    libc::read(pfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+                    let rc = libc::poll(&mut pfd_poll, 1, timeout_ms);
+                    if rc > 0 && (pfd_poll.revents & libc::POLLIN) != 0 {
+                        let mut val: u64 = 0;
+                        libc::read(pfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+                    }
                 }
             } else {
                 let cur = self.futex_word.load(Ordering::Acquire);

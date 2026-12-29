@@ -893,6 +893,7 @@ impl<S: Read + Write> H2Session<S> {
         let stream_id = self.submit_request(options)?;
         let mut headers_dispatched = false;
         let mut stream_ended = false;
+        let mut idle_backoff_ms: u64 = 1;
 
         while !stream_ended {
             if is_cancelled() {
@@ -916,10 +917,14 @@ impl<S: Read + Write> H2Session<S> {
 
             let events = match self.drive_once() {
                 Ok(ev) if ev.is_empty() => {
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(idle_backoff_ms));
+                    idle_backoff_ms = (idle_backoff_ms * 2).min(16);
                     continue;
                 }
-                Ok(ev) => ev,
+                Ok(ev) => {
+                    idle_backoff_ms = 1;
+                    ev
+                }
                 Err(e) => {
                     if headers_dispatched && self.goaway_received {
                         break;
@@ -1074,7 +1079,8 @@ impl<S: Read + Write> SharedH2Session<S> {
             }
 
             if let Some(ring) = body_ring {
-                while ring.should_stop_reading() && !ring.is_closed.load(Ordering::Acquire) {
+                let mut shared_idle_backoff_ms: u64 = 1;
+        while ring.should_stop_reading() && !ring.is_closed.load(Ordering::Acquire) {
                     if is_cancelled() {
                         return Ok(headers_dispatched);
                     }
@@ -1114,6 +1120,7 @@ impl<S: Read + Write> SharedH2Session<S> {
                 break;
             }
             if got_signal {
+                shared_idle_backoff_ms = 1;
                 continue;
             }
 
@@ -1196,7 +1203,10 @@ impl<S: Read + Write> SharedH2Session<S> {
             };
 
             if let Ok(false) = drive_res {
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(shared_idle_backoff_ms));
+                shared_idle_backoff_ms = (shared_idle_backoff_ms * 2).min(16);
+            } else if let Ok(true) = drive_res {
+                shared_idle_backoff_ms = 1;
             }
         }
 

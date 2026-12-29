@@ -632,7 +632,28 @@ impl Http3Client {
                     received_wire_body_bytes
                 ));
             } else if !got_packet && !stream_finished {
-                std::thread::sleep(Duration::from_millis(2));
+                let wait_ms: i32 = state
+                    .conn
+                    .timeout()
+                    .map(|d| d.as_millis().clamp(1, 25) as i32)
+                    .unwrap_or(15);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let mut pfd = libc::pollfd {
+                        fd: state.socket.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` references the live `state.socket` descriptor for this call.
+                    unsafe {
+                        libc::poll(&mut pfd, 1, wait_ms);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    std::thread::sleep(Duration::from_millis(wait_ms as u64));
+                }
             }
         }
 

@@ -53,8 +53,9 @@ impl Drop for PerfTelemetry {
     fn drop(&mut self) {
         ACTIVE_STREAMS.fetch_sub(1, Ordering::AcqRel);
         let total_ms = self.total_start.elapsed().as_secs_f64() * 1000.0;
-        eprintln!(
-            "[ZNET-PERF] {} {}{} | proto={} reused={} streams={} | dns={:.1}ms tls={:.1}ms ttfb={:.1}ms body={:.1}ms total={:.1}ms status={}",
+        if crate::net_debug_enabled() {
+            eprintln!(
+                "[ZNET-PERF] {} {}{} | proto={} reused={} streams={} | dns={:.1}ms tls={:.1}ms ttfb={:.1}ms body={:.1}ms total={:.1}ms status={}",
             self.method,
             self.host,
             self.path_prefix,
@@ -68,6 +69,7 @@ impl Drop for PerfTelemetry {
             total_ms,
             self.status,
         );
+        }
     }
 }
 
@@ -412,7 +414,9 @@ impl HttpClientEngine {
                 if let Err(e) = proactor.attach(udp_fd.as_raw_fd()) {
                     h3_failed = true;
                     h3_elapsed_ms = race_start.elapsed().as_secs_f64() * 1000.0;
-                    eprintln!("[ZNET-HE3] proactor attach UDP failed: {}", e);
+                    if crate::net_debug_enabled() {
+                        eprintln!("[ZNET-HE3] proactor attach UDP failed: {}", e);
+                    }
                 } else {
                     quic_state.flush_transmits();
                     match proactor.push(PollOnce::new(udp_fd.clone(), Interest::Readable)) {
@@ -1327,10 +1331,12 @@ impl HttpClientEngine {
                         h3_ms,
                     }) => {
                         self.alt_svc_registry.mark_healthy(&host, port);
-                        eprintln!(
-                            "[ZNET-HE3] origin={}:{} cad_ms={:.1} h3_ms={:.1} h2_ms=0.0 winner=h3 demoted=false",
-                            host, port, cad_ms, h3_ms
-                        );
+                        if crate::net_debug_enabled() {
+                            eprintln!(
+                                "[ZNET-HE3] origin={}:{} cad_ms={:.1} h3_ms={:.1} h2_ms=0.0 winner=h3 demoted=false",
+                                host, port, cad_ms, h3_ms
+                            );
+                        }
                         perf.tcp_tls_ms = h3_ms;
 
                         // Full middleware parity for HTTP/3: optional CookieJar merge/Set-Cookie, hop-by-hop strip, Accept-Encoding
@@ -1406,7 +1412,9 @@ impl HttpClientEngine {
                                     return Err(e);
                                 }
                                 // Safe pre-header idempotent H3 failure; demoted origin and falling back to TCP/TLS.
-                                eprintln!("[ZNET-HE3] H3 fallback origin={}:{} err={}", host, port, e);
+                                if crate::net_debug_enabled() {
+                                    eprintln!("[ZNET-HE3] H3 fallback origin={}:{} err={}", host, port, e);
+                                }
                                 perf.tcp_tls_ms = 0.0;
                             }
                         }
@@ -1421,10 +1429,12 @@ impl HttpClientEngine {
                         if demoted {
                             self.alt_svc_registry.mark_broken(&host, port);
                         }
-                        eprintln!(
-                            "[ZNET-HE3] origin={}:{} cad_ms={:.1} h3_ms={:.1} h2_ms={:.1} winner=h2 demoted={}",
-                            host, port, cad_ms, h3_ms, h2_ms, demoted
-                        );
+                        if crate::net_debug_enabled() {
+                            eprintln!(
+                                "[ZNET-HE3] origin={}:{} cad_ms={:.1} h3_ms={:.1} h2_ms={:.1} winner=h2 demoted={}",
+                                host, port, cad_ms, h3_ms, h2_ms, demoted
+                            );
+                        }
                         perf.tcp_tls_ms = h2_ms;
                         if alpn.as_deref() == Some(b"h2") {
                             perf.proto = "h2";
