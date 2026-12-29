@@ -16,12 +16,22 @@ use std::net::{TcpStream, UdpSocket};
 use compio_driver::{AsRawFd, Proactor};
 use crate::protocols::tls::{BoringSessionStore, BoringTlsConfig, TlsFingerprintProfile};
 
-/// Cached runtime check for `ZAWRA_NET_DEBUG` (enabled when set and not `"0"`).
+/// Cached runtime check for `ZAWRA_NET_DEBUG` or `ZAWRA_DEBUG_LOGS=net|all`.
 pub(crate) fn net_debug_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("ZAWRA_NET_DEBUG")
+        if std::env::var("ZAWRA_NET_DEBUG")
             .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        std::env::var("ZAWRA_DEBUG_LOGS")
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .any(|t| matches!(t, "net" | "all" | "1"))
+            })
             .unwrap_or(false)
     })
 }
