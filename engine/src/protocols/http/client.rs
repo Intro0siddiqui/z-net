@@ -1831,6 +1831,9 @@ impl HttpClientEngine {
                         }
                     }
                 }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
                     return Err("HTTP request timed out".to_string());
                 }
