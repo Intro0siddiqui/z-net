@@ -513,7 +513,8 @@ impl<S: Read + Write> H2Session<S> {
             Err(ref e)
                 if e.kind() == ErrorKind::WouldBlock
                     || e.kind() == ErrorKind::TimedOut
-                    || e.kind() == ErrorKind::Interrupted =>
+                    || e.kind() == ErrorKind::Interrupted
+                    || (cfg!(unix) && e.raw_os_error() == Some(4)) =>
             {
                 return Ok(Vec::new());
             }

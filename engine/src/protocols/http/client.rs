@@ -151,27 +151,59 @@ enum ActiveStream {
     BoringTls(Box<BoringStream>),
 }
 
+#[inline]
+fn is_eintr(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Interrupted {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if e.raw_os_error() == Some(4) {
+            return true;
+        }
+    }
+    false
+}
+
 impl Read for ActiveStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::BoringTls(s) => s.read(buf),
+        loop {
+            let res = match self {
+                Self::Plain(s) => s.read(buf),
+                Self::BoringTls(s) => s.read(buf),
+            };
+            match res {
+                Err(ref e) if is_eintr(e) => continue,
+                other => return other,
+            }
         }
     }
 }
 
 impl Write for ActiveStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.write(buf),
-            Self::BoringTls(s) => s.write(buf),
+        loop {
+            let res = match self {
+                Self::Plain(s) => s.write(buf),
+                Self::BoringTls(s) => s.write(buf),
+            };
+            match res {
+                Err(ref e) if is_eintr(e) => continue,
+                other => return other,
+            }
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush(),
-            Self::BoringTls(s) => s.flush(),
+        loop {
+            let res = match self {
+                Self::Plain(s) => s.flush(),
+                Self::BoringTls(s) => s.flush(),
+            };
+            match res {
+                Err(ref e) if is_eintr(e) => continue,
+                other => return other,
+            }
         }
     }
 }
@@ -1831,7 +1863,7 @@ impl HttpClientEngine {
                         }
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                Err(ref e) if is_eintr(e) => {
                     continue;
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
