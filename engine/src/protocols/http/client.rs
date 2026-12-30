@@ -355,6 +355,17 @@ impl HttpClientEngine {
 
         let tcp_start = Instant::now();
         let connect_timeout = std::cmp::min(timeout, Duration::from_secs(3));
+
+        #[cfg(unix)]
+        if addrs.len() > 1 {
+            if let Some(s) = Self::connect_tcp_happy_eyeballs_unix(&addrs, timeout) {
+                *tcp_ms = tcp_start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(s);
+            }
+            *tcp_ms = tcp_start.elapsed().as_secs_f64() * 1000.0;
+            return Err(format!("Could not connect to {}:{}", host, port));
+        }
+
         for addr in addrs {
             if let Ok(s) = TcpStream::connect_timeout(&addr, connect_timeout) {
                 let _ = s.set_nodelay(true);
@@ -367,6 +378,127 @@ impl HttpClientEngine {
         *tcp_ms = tcp_start.elapsed().as_secs_f64() * 1000.0;
 
         Err(format!("Could not connect to {}:{}", host, port))
+    }
+
+    /// Happy Eyeballs staggered parallel non-blocking TCP connect (200ms stagger).
+    /// Avoids burning 3 seconds sequentially on a single blackholed/slow edge IP.
+    #[cfg(unix)]
+    fn connect_tcp_happy_eyeballs_unix(
+        addrs: &[std::net::SocketAddr],
+        timeout: Duration,
+    ) -> Option<TcpStream> {
+        use std::os::unix::io::AsRawFd;
+
+        const MAX_CANDIDATES: usize = 6;
+        const STAGGER: Duration = Duration::from_millis(200);
+
+        let candidates = &addrs[..addrs.len().min(MAX_CANDIDATES)];
+        let overall_deadline = Instant::now() + std::cmp::min(timeout, Duration::from_secs(5));
+        let mut pending: Vec<Socket2> = Vec::with_capacity(candidates.len());
+        let mut next_idx: usize = 0;
+        let mut next_attempt_at = Instant::now();
+
+        let finish_socket = |sock: Socket2| -> TcpStream {
+            let _ = sock.set_nonblocking(false);
+            let s: TcpStream = sock.into();
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(Some(timeout));
+            let _ = s.set_write_timeout(Some(timeout));
+            s
+        };
+
+        while Instant::now() < overall_deadline && (next_idx < candidates.len() || !pending.is_empty()) {
+            while next_idx < candidates.len()
+                && (pending.is_empty() || Instant::now() >= next_attempt_at)
+            {
+                let addr = candidates[next_idx];
+                next_idx += 1;
+                let sock = match Socket2::new(
+                    Domain::for_address(addr),
+                    Type::STREAM,
+                    Some(Protocol::TCP),
+                ) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                if sock.set_nonblocking(true).is_err() {
+                    continue;
+                }
+                match sock.connect(&SockAddr::from(addr)) {
+                    Ok(()) => return Some(finish_socket(sock)),
+                    Err(e)
+                        if e.raw_os_error() == Some(libc::EINPROGRESS)
+                            || e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        pending.push(sock);
+                        next_attempt_at = Instant::now() + STAGGER;
+                        break;
+                    }
+                    Err(_) => {
+                        // Immediate ECONNREFUSED/ENETUNREACH — advance to next IP immediately
+                        continue;
+                    }
+                }
+            }
+
+            if pending.is_empty() {
+                continue;
+            }
+
+            let now = Instant::now();
+            if now >= overall_deadline {
+                break;
+            }
+            let wait_until = if next_idx < candidates.len() && next_attempt_at < overall_deadline {
+                next_attempt_at
+            } else {
+                overall_deadline
+            };
+            let poll_ms = wait_until
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as i32;
+
+            let mut fds: Vec<libc::pollfd> = pending
+                .iter()
+                .map(|s| libc::pollfd {
+                    fd: s.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                })
+                .collect();
+
+            // SAFETY: `fds` holds valid pollfd entries pointing to live sockets owned by `pending`.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if is_eintr(&err) {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+
+            let mut failed_indices = Vec::new();
+            for (i, pfd) in fds.iter().enumerate() {
+                if (pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 {
+                    match pending[i].take_error() {
+                        Ok(None) if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) == 0 => {
+                            let winner = pending.swap_remove(i);
+                            return Some(finish_socket(winner));
+                        }
+                        _ => failed_indices.push(i),
+                    }
+                }
+            }
+            for i in failed_indices.into_iter().rev() {
+                pending.swap_remove(i);
+            }
+        }
+
+        None
     }
 
     /// Single-threaded `compio-driver::Proactor`-driven Happy Eyeballs v3 race.

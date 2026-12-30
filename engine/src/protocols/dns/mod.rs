@@ -7,8 +7,9 @@ pub mod hosts;
 pub mod udp;
 pub mod wire;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::protocols::tls::BoringTlsConfig;
@@ -45,11 +46,81 @@ impl Default for DnsResolverConfig {
     }
 }
 
+struct InFlightDns {
+    state: Mutex<Option<Result<Vec<IpAddr>, String>>>,
+    done: Condvar,
+}
+
+impl InFlightDns {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            done: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, res: Result<Vec<IpAddr>, String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.is_none() {
+                *guard = Some(res);
+                self.done.notify_all();
+            }
+        }
+    }
+
+    fn wait(&self) -> Result<Vec<IpAddr>, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "DNS singleflight lock poisoned".to_string())?;
+        while guard.is_none() {
+            guard = self
+                .done
+                .wait(guard)
+                .map_err(|_| "DNS singleflight lock poisoned".to_string())?;
+        }
+        guard
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| Err("DNS singleflight returned empty state".to_string()))
+    }
+}
+
+struct InFlightGuard<'a> {
+    map: &'a Mutex<HashMap<String, Arc<InFlightDns>>>,
+    key: String,
+    slot: Arc<InFlightDns>,
+    completed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn complete(mut self, res: &Result<Vec<IpAddr>, String>) {
+        self.completed = true;
+        if let Ok(mut m) = self.map.lock() {
+            m.remove(&self.key);
+        }
+        self.slot.finish(res.clone());
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut m) = self.map.lock() {
+                m.remove(&self.key);
+            }
+            self.slot
+                .finish(Err(format!("DNS lookup aborted for {}", self.key)));
+        }
+    }
+}
+
 pub struct DnsResolver {
     pub config: DnsResolverConfig,
     pub cache: Arc<DnsCache>,
     pub nameservers: Vec<SocketAddr>,
     tls_config: Arc<BoringTlsConfig>,
+    in_flight: Mutex<HashMap<String, Arc<InFlightDns>>>,
 }
 
 impl DnsResolver {
@@ -60,6 +131,7 @@ impl DnsResolver {
             cache: Arc::new(DnsCache::default()),
             nameservers,
             tls_config,
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -94,7 +166,47 @@ impl DnsResolver {
             return Ok(cached_addrs);
         }
 
-        // 4. Resolve using configured mode
+        // 4. Singleflight deduplication: coalesce concurrent misses for the same host
+        let key = clean_host.to_ascii_lowercase();
+        let (slot, is_leader) = {
+            let mut map = self
+                .in_flight
+                .lock()
+                .map_err(|_| "DNS singleflight map poisoned".to_string())?;
+            if let Some(existing) = map.get(&key) {
+                (existing.clone(), false)
+            } else {
+                let created = Arc::new(InFlightDns::new());
+                map.insert(key.clone(), created.clone());
+                (created, true)
+            }
+        };
+
+        if !is_leader {
+            let ips = slot.wait()?;
+            let mut addrs: Vec<SocketAddr> =
+                ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+            addrs.sort_by_key(|addr| !addr.is_ipv4());
+            return Ok(addrs);
+        }
+
+        let guard = InFlightGuard {
+            map: &self.in_flight,
+            key,
+            slot,
+            completed: false,
+        };
+
+        let resolved = self.resolve_uncached(clean_host, port);
+        let ips_res = resolved
+            .as_ref()
+            .map(|addrs| addrs.iter().map(|a| a.ip()).collect::<Vec<IpAddr>>())
+            .map_err(|e| e.clone());
+        guard.complete(&ips_res);
+        resolved
+    }
+
+    fn resolve_uncached(&self, clean_host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
         match self.config.mode {
             DnsMode::Native => self.resolve_native(clean_host, port),
             DnsMode::DoH => {

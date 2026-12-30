@@ -303,8 +303,29 @@ fn resolve_both_poll_unix(
     q_a.send_next(nameservers, timeout);
     q_aaaa.send_next(nameservers, timeout);
 
+    // RFC 8305 resolution delay: once IPv4 (A) succeeds, wait at most 50ms for
+    // AAAA instead of stalling across all remaining nameservers.
+    const AAAA_GRACE_WINDOW: Duration = Duration::from_millis(50);
+    let mut aaaa_grace_deadline: Option<Instant> = None;
+
     while q_a.result.is_none() || q_aaaa.result.is_none() {
         let now = Instant::now();
+        if aaaa_grace_deadline.is_none()
+            && matches!(&q_a.result, Some(Ok(recs)) if !recs.is_empty())
+        {
+            let grace = now + AAAA_GRACE_WINDOW;
+            aaaa_grace_deadline = Some(grace);
+            if q_aaaa.result.is_none() && q_aaaa.deadline > grace {
+                q_aaaa.deadline = grace;
+            }
+        }
+        if let Some(grace) = aaaa_grace_deadline {
+            if q_aaaa.result.is_none() && now >= grace {
+                q_aaaa.socket = None;
+                q_aaaa.result = Some(Err("AAAA grace window elapsed after A success".to_string()));
+                break;
+            }
+        }
         if q_a.result.is_none() && q_a.socket.is_some() && now >= q_a.deadline {
             let ns = nameservers[q_a.ns_idx - 1];
             q_a.last_err = format!("DNS UDP timeout from {}", ns);
@@ -314,6 +335,11 @@ fn resolve_both_poll_unix(
             let ns = nameservers[q_aaaa.ns_idx - 1];
             q_aaaa.last_err = format!("DNS UDP timeout from {}", ns);
             q_aaaa.send_next(nameservers, timeout);
+            if let Some(grace) = aaaa_grace_deadline {
+                if q_aaaa.deadline > grace {
+                    q_aaaa.deadline = grace;
+                }
+            }
         }
 
         let mut fds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 2];
