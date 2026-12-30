@@ -53,22 +53,54 @@ impl Drop for PerfTelemetry {
     fn drop(&mut self) {
         ACTIVE_STREAMS.fetch_sub(1, Ordering::AcqRel);
         let total_ms = self.total_start.elapsed().as_secs_f64() * 1000.0;
+        let is_slow = self.dns_ms >= 3000.0 || self.tcp_tls_ms >= 3000.0 || self.ttfb_ms >= 3000.0;
+        let is_media_error = self.status >= 400
+            && (self.host.contains("googlevideo.com")
+                || self.path_prefix.contains("videoplayback")
+                || self.path_prefix.ends_with(".m3u8")
+                || self.path_prefix.ends_with(".mpd")
+                || self.path_prefix.ends_with(".mp4")
+                || self.path_prefix.ends_with(".webm")
+                || self.path_prefix.ends_with(".m4s"));
         if crate::net_debug_enabled() {
             eprintln!(
                 "[ZNET-PERF] {} {}{} | proto={} reused={} streams={} | dns={:.1}ms tls={:.1}ms ttfb={:.1}ms body={:.1}ms total={:.1}ms status={}",
-            self.method,
-            self.host,
-            self.path_prefix,
-            self.proto,
-            self.reused,
-            self.streams,
-            self.dns_ms,
-            self.tcp_tls_ms,
-            self.ttfb_ms,
-            self.body_ms,
-            total_ms,
-            self.status,
-        );
+                self.method,
+                self.host,
+                self.path_prefix,
+                self.proto,
+                self.reused,
+                self.streams,
+                self.dns_ms,
+                self.tcp_tls_ms,
+                self.ttfb_ms,
+                self.body_ms,
+                total_ms,
+                self.status,
+            );
+        } else if is_slow || is_media_error {
+            let reason = if is_media_error && is_slow {
+                "slow+media-http-error"
+            } else if is_media_error {
+                "media-http-error"
+            } else {
+                "slow-request"
+            };
+            eprintln!(
+                "[ZNET-WARN] {} {} {}{} | proto={} reused={} streams={} | dns={:.1}ms tls={:.1}ms ttfb={:.1}ms total={:.1}ms status={}",
+                reason,
+                self.method,
+                self.host,
+                self.path_prefix,
+                self.proto,
+                self.reused,
+                self.streams,
+                self.dns_ms,
+                self.tcp_tls_ms,
+                self.ttfb_ms,
+                total_ms,
+                self.status,
+            );
         }
     }
 }
